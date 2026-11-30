@@ -31,6 +31,7 @@ import {
   StructuredLogger,
 } from "./observability/logger.js";
 import { SecurityContext, UserRole } from "./types.js";
+import { VERSION } from "./version.js";
 import type { OAuthProvider } from "mcp-use/oauth";
 import {
   oauthProviderFromEnv,
@@ -162,7 +163,7 @@ export function createSecureMcpServer(
   // exposed as a plain MCPServer because callbacks read ctx.auth defensively.
   const server = new MCPServer({
     name: "mcp-secure-db",
-    version: "1.0.0",
+    version: VERSION,
     description:
       "Zero-trust SQL MCP gateway with declarative policy, live introspection, layered AST validation, parameterized templates, and isolated database execution",
     ...(oauthProvider ? { oauth: oauthProvider } : {}),
@@ -360,7 +361,7 @@ export function createSecureMcpServer(
       {
         status: "ok",
         service: "mcp-secure-db",
-        version: "1.0.0",
+        version: VERSION,
         engine: policy.engine.type,
         policyMode: policy.mode,
         adhocSqlEnabled: policy.adhocSql.enabled,
@@ -492,7 +493,7 @@ export function createSecureMcpServer(
     const uri = ctx.params.uri;
     if (!rbac.canAccessResource(secCtx.role, uri)) {
       const isUnauth = secCtx.role === "unauthenticated";
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: `resource:${uri}`,
@@ -522,7 +523,7 @@ export function createSecureMcpServer(
     const promptName = ctx.params.name;
     if (!rbac.canAccessPrompt(secCtx.role, promptName)) {
       const isUnauth = secCtx.role === "unauthenticated";
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: `prompt:${promptName}`,
@@ -928,7 +929,7 @@ export function createSecureMcpServer(
   async function handleReadCatalogResource(uri: URL, ctx?: any) {
     const secCtx = resolveAuthContext(undefined, ctx);
     if (!rbac.canReadCatalog(secCtx.role)) {
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: "resource:schema://catalog",
@@ -962,7 +963,7 @@ export function createSecureMcpServer(
   async function handleReadSecurityRulesResource(uri: URL, ctx?: any) {
     const secCtx = resolveAuthContext(undefined, ctx);
     if (!rbac.canAccessResource(secCtx.role, "policy://security-rules")) {
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: "resource:policy://security-rules",

@@ -131,6 +131,8 @@ export function createQueryEngine(
         ssl: policy.engine.ssl,
         roleTableAllowlist: policy.roleAllowedTables,
         policy,
+        audit: options.audit,
+        metrics: options.metrics,
         ...options.postgresOptions,
       });
     }
@@ -163,6 +165,8 @@ export function createQueryEngine(
     return new PostgresQueryEngine({
       connectionString,
       policy: buildDefaultDemoPolicy("postgres"),
+      audit: options.audit,
+      metrics: options.metrics,
       ...options.postgresOptions,
     });
   }

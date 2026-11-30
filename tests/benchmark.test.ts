@@ -1,6 +1,4 @@
 import { describe, it, expect } from "vitest";
-import fs from "node:fs";
-import path from "node:path";
 import {
   executeFullBenchmarkSuite,
   BenchmarkResult,
@@ -22,9 +20,8 @@ describe("Reproducible Performance Benchmark Harness", () => {
       expect(res.metrics.opsPerSec).toBeGreaterThan(100);
     }
 
-    const outPath = path.join(process.cwd(), "bench", "results.json");
-    fs.writeFileSync(outPath, JSON.stringify(results, null, 2), "utf8");
-    expect(fs.existsSync(outPath)).toBe(true);
+    // Published numbers in bench/results.json are produced by `pnpm bench`
+    // (bench/run-bench.ts); the unit test only checks the benchmark harness.
 
     const simple = results[0];
     console.log(

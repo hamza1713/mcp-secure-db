@@ -102,7 +102,8 @@ export interface AuditLogEntry {
   timestamp: string;
   requestId?: string;
   principal: string;
-  role: UserRole;
+  /** Caller role, or "system" for entries the gateway writes itself (e.g. rotation anchors). */
+  role: UserRole | "system";
   tenantId?: string;
   tool?: string;
   query: string;

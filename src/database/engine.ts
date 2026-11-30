@@ -21,6 +21,7 @@ import {
   getAllowedTablesFromMap,
   PII_COLUMNS,
   SQL_LIMITS,
+  roleHasPiiAccess,
 } from "../security/policy.js";
 import {
   enforceResultPolicy,
@@ -88,6 +89,7 @@ export class SecureDatabaseEngine {
   private readonly workerPoolSize: number;
   private readonly extraSeedSql: string;
   private readonly extraAllowedViews: string[];
+  private readonly engineWideViewGrants: string[];
   private readonly explicitSqliteDbPath: string | null;
   private readonly explicitPolicy: ResolvedPolicy | null;
   private readonly metrics: MetricsRegistry;
@@ -133,6 +135,11 @@ export class SecureDatabaseEngine {
     this.extraAllowedViews = [
       ...new Set(mergedViews.map((v) => v.toLowerCase())),
     ];
+    // Views passed directly to the engine (not via a policy file) are an explicit
+    // grant to every authenticated role. Policy-file views stay per role.
+    this.engineWideViewGrants = [
+      ...new Set((opts.extraAllowedViews ?? []).map((v) => v.toLowerCase())),
+    ];
 
     const configuredPath =
       opts.sqliteDbPath ?? opts.policy?.engine.sqlitePath ?? null;
@@ -160,6 +167,18 @@ export class SecureDatabaseEngine {
     return buildDefaultDemoPolicy("sqlite", this.getEffectiveDbPath());
   }
 
+  private withEngineWideViewGrants(
+    map: Record<UserRole, readonly string[]>
+  ): Record<UserRole, readonly string[]> {
+    if (this.engineWideViewGrants.length === 0) return map;
+    const out: Record<string, readonly string[]> = { unauthenticated: [] };
+    for (const [role, tables] of Object.entries(map)) {
+      if (role === "unauthenticated") continue;
+      out[role] = [...new Set([...tables, ...this.engineWideViewGrants])];
+    }
+    return out as Record<UserRole, readonly string[]>;
+  }
+
   private getActiveSchemaBundle(): {
     tableMetadata: Record<string, TableMetadata>;
     roleAllowedTables: Record<UserRole, readonly string[]>;
@@ -178,7 +197,9 @@ export class SecureDatabaseEngine {
       }
       return {
         tableMetadata,
-        roleAllowedTables: this.explicitPolicy.roleAllowedTables,
+        roleAllowedTables: this.withEngineWideViewGrants(
+          this.explicitPolicy.roleAllowedTables
+        ),
         piiColumns: allPii,
         piiColumnsByTable,
       };
@@ -188,14 +209,18 @@ export class SecureDatabaseEngine {
     if (dbPath) {
       return {
         tableMetadata: this.liveTableMetadata ?? COMPANY_TABLE_METADATA,
-        roleAllowedTables: COMPANY_ROLE_ALLOWED_TABLES,
+        roleAllowedTables: this.withEngineWideViewGrants(
+          COMPANY_ROLE_ALLOWED_TABLES
+        ),
         piiColumns: this.liveAllPiiColumns ?? PII_COLUMNS,
         piiColumnsByTable: this.livePiiColumnsByTable ?? {},
       };
     }
     return {
       tableMetadata: this.liveTableMetadata ?? DEFAULT_TABLE_METADATA,
-      roleAllowedTables: DEFAULT_ROLE_ALLOWED_TABLES,
+      roleAllowedTables: this.withEngineWideViewGrants(
+        DEFAULT_ROLE_ALLOWED_TABLES
+      ),
       piiColumns: this.liveAllPiiColumns ?? PII_COLUMNS,
       piiColumnsByTable: this.livePiiColumnsByTable ?? {},
     };
@@ -219,6 +244,7 @@ export class SecureDatabaseEngine {
       tableMetadata,
       piiColumns,
       piiColumnsByTable,
+      piiAccessRoles: policy.piiAccessRoles,
     });
   }
 
@@ -273,6 +299,7 @@ export class SecureDatabaseEngine {
           admin: [...roleAllowedTables.admin],
         },
         extraAllowedViews: this.extraAllowedViews,
+        piiAccessRoles: [...activePolicy.piiAccessRoles],
         maxPageCount: this.maxPageCount,
         maxAuthorizerOps: this.maxAuthorizerOps,
         maxRows: activePolicy.adhocSql.maxRows,
@@ -595,6 +622,7 @@ export class SecureDatabaseEngine {
         // Layer 5: Result-level PII fail-closed check
         enforceResultPolicy({
           role,
+          allowPii: roleHasPiiAccess(role, activePolicy.piiAccessRoles),
           columns,
           rows,
           extraSensitiveSubstrings: activePolicy.pii.extraSensitiveSubstrings,
@@ -708,7 +736,7 @@ export class SecureDatabaseEngine {
     const activePolicy = this.getActivePolicy();
     if (
       activePolicy.tenantIsolation.requireTenantId &&
-      role !== "admin" &&
+      !activePolicy.tenantBypassRoles.includes(role) &&
       !execCtx?.tenantId
     ) {
       this.audit.log({
@@ -795,7 +823,7 @@ export class SecureDatabaseEngine {
     const activePolicy = this.getActivePolicy();
     if (
       activePolicy.tenantIsolation.requireTenantId &&
-      role !== "admin" &&
+      !activePolicy.tenantBypassRoles.includes(role) &&
       !execCtx?.tenantId
     ) {
       this.audit.log({
@@ -828,11 +856,7 @@ export class SecureDatabaseEngine {
   public getTables(role: UserRole = "unauthenticated") {
     if (role === "unauthenticated") return [];
     const { tableMetadata, roleAllowedTables } = this.getActiveSchemaBundle();
-    const allowed = getAllowedTablesFromMap(
-      role,
-      roleAllowedTables,
-      this.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, roleAllowedTables);
     return Object.values(tableMetadata)
       .filter((tbl) => allowed.has(tbl.name.toLowerCase()))
       .map((tbl) => ({
@@ -840,7 +864,7 @@ export class SecureDatabaseEngine {
         description: tbl.description,
         rowCount: tbl.rowCount,
         columns: tbl.columns
-          .filter((c) => role === "admin" || !c.isPII)
+          .filter((c) => roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles) || !c.isPII)
           .map((c) => c.name),
       }));
   }
@@ -851,11 +875,7 @@ export class SecureDatabaseEngine {
   ): TableSchemaInfo | null {
     if (role === "unauthenticated") return null;
     const { tableMetadata, roleAllowedTables } = this.getActiveSchemaBundle();
-    const allowed = getAllowedTablesFromMap(
-      role,
-      roleAllowedTables,
-      this.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, roleAllowedTables);
     const normalized = tableName.toLowerCase();
     if (!allowed.has(normalized)) return null;
     const table = tableMetadata[normalized];
@@ -863,7 +883,7 @@ export class SecureDatabaseEngine {
     if (table.adminOnly && role !== "admin") return null;
 
     const visibleColumns = table.columns
-      .filter((c) => role === "admin" || !c.isPII)
+      .filter((c) => roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles) || !c.isPII)
       .map((c) => ({
         name: c.name,
         type: c.type,
@@ -872,7 +892,7 @@ export class SecureDatabaseEngine {
         hidden: false,
       }));
     const redactedPiiColumnCount =
-      role === "admin" ? 0 : table.columns.filter((c) => c.isPII).length;
+      roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles) ? 0 : table.columns.filter((c) => c.isPII).length;
 
     return {
       name: table.name,
@@ -888,11 +908,7 @@ export class SecureDatabaseEngine {
   ): Record<string, FilteredCatalogEntry> {
     if (role === "unauthenticated") return {};
     const { tableMetadata, roleAllowedTables } = this.getActiveSchemaBundle();
-    const allowed = getAllowedTablesFromMap(
-      role,
-      roleAllowedTables,
-      this.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, roleAllowedTables);
     return Object.fromEntries(
       Object.entries(tableMetadata)
         .filter(
@@ -907,7 +923,7 @@ export class SecureDatabaseEngine {
             description: meta.description,
             rowCount: meta.rowCount,
             columns: meta.columns
-              .filter((col) => role === "admin" || !col.isPII)
+              .filter((col) => roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles) || !col.isPII)
               .map((col) => ({
                 name: col.name,
                 type: col.type,
@@ -915,7 +931,7 @@ export class SecureDatabaseEngine {
                 description: col.description,
               })),
             redactedPiiColumnCount:
-              role === "admin"
+              roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles)
                 ? 0
                 : meta.columns.filter((col) => col.isPII).length,
           },

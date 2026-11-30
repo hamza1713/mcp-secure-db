@@ -1,5 +1,5 @@
 import { UserRole } from "../types.js";
-import { PII_COLUMNS } from "./policy.js";
+import { PII_COLUMNS, roleHasPiiAccess } from "./policy.js";
 
 /**
  * Result-level policy checks providing defense in depth behind the AST validator
@@ -34,6 +34,11 @@ export class SecurityResultPolicyViolation extends Error {
 
 export interface ResultPolicyInput {
   role: UserRole;
+  /**
+   * Whether the caller's role was granted PII access (policy `allow_pii`).
+   * When omitted, falls back to the legacy demo behaviour (only `admin`).
+   */
+  allowPii?: boolean;
   columns: string[];
   rows: Record<string, unknown>[];
   extraSensitiveSubstrings?: string[];
@@ -41,6 +46,7 @@ export interface ResultPolicyInput {
 
 export function enforceResultPolicy(input: ResultPolicyInput): void {
   const { role, columns, rows, extraSensitiveSubstrings = [] } = input;
+  const allowPii = input.allowPii ?? roleHasPiiAccess(role);
 
   if (role === "unauthenticated") {
     throw new SecurityResultPolicyViolation(
@@ -48,8 +54,8 @@ export function enforceResultPolicy(input: ResultPolicyInput): void {
     );
   }
 
-  // Admin holds explicit db:pii:access scope
-  if (role === "admin") {
+  // Roles granted PII access (allow_pii) skip output PII scanning
+  if (allowPii) {
     return;
   }
 

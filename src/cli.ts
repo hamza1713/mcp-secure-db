@@ -6,8 +6,9 @@ import readline from "node:readline";
 import { parseArgs } from "node:util";
 import { AuthenticatedRole, validateTenantId } from "./security/rbac.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
-import { verifyAuditLogFile } from "./database/audit.js";
+import { verifyAuditLogChain, verifyAuditLogFile } from "./database/audit.js";
 import { createSecureMcpServer } from "./index.js";
+import { VERSION } from "./version.js";
 
 const VALID_STDIO_ROLES = new Set<AuthenticatedRole>([
   "public_viewer",
@@ -16,7 +17,7 @@ const VALID_STDIO_ROLES = new Set<AuthenticatedRole>([
 ]);
 
 function printHelp(): void {
-  process.stderr.write(`mcp-secure-db v1.0.0 — Zero-Trust SQL MCP Gateway
+  process.stderr.write(`mcp-secure-db v${VERSION} — Zero-Trust SQL MCP Gateway
 
 Usage:
   mcp-secure-db [options]
@@ -33,7 +34,8 @@ Options:
   --offline                  With --validate-policy, validate policy schema and templates without connecting to PostgreSQL
   --verify-audit [path]      Cryptographically verify SHA-256 / HMAC-SHA256 hash chain of an audit JSONL file, then exit
   --audit-path <path>        Explicit audit JSONL path for --verify-audit (defaults to $MCP_SECURE_DB_AUDIT_PATH or ./data/audit.jsonl)
-  --version                  Show version
+  --include-rotated          With --verify-audit, also verify every retained rotated segment and the links between them
+  --version                 Show version
   --help                     Show this help message
 `);
 }
@@ -65,6 +67,7 @@ async function main(): Promise<void> {
       "validate-policy": { type: "boolean", default: false },
       "verify-audit": { type: "boolean", default: false },
       "audit-path": { type: "string" },
+      "include-rotated": { type: "boolean", default: false },
       offline: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", short: "v", default: false },
@@ -79,7 +82,7 @@ async function main(): Promise<void> {
   }
 
   if (values.version) {
-    process.stdout.write("mcp-secure-db 1.0.0\n");
+    process.stdout.write(`mcp-secure-db ${VERSION}\n`);
     process.exit(0);
   }
 
@@ -90,7 +93,9 @@ async function main(): Promise<void> {
       process.env.MCP_SECURE_DB_AUDIT_PATH?.trim() ??
       path.resolve(process.cwd(), "data", "audit.jsonl");
 
-    const report = verifyAuditLogFile(targetAuditPath);
+    const report = values["include-rotated"]
+      ? verifyAuditLogChain(targetAuditPath)
+      : verifyAuditLogFile(targetAuditPath);
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
     process.exit(report.valid ? 0 : 1);
   }
@@ -204,6 +209,7 @@ async function main(): Promise<void> {
         tableMetadata: declaredTableMeta,
         piiColumns: allPii,
         piiColumnsByTable: policy.pii.explicitColumnsByTable,
+        piiAccessRoles: policy.piiAccessRoles,
       });
 
       try {

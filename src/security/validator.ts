@@ -10,6 +10,8 @@ import {
   SQL_LIMITS,
   getAllowedTablesForRole,
   getAllowedTablesFromMap,
+  DEFAULT_PII_ACCESS_ROLES,
+  roleHasPiiAccess,
 } from "./policy.js";
 
 const DISALLOWED_CONTROL_CHARS_REGEX =
@@ -37,6 +39,11 @@ export interface SQLValidatorOptions {
   tableMetadata?: Record<string, TableMetadata>;
   piiColumns?: Set<string>;
   piiColumnsByTable?: Record<string, Set<string>>;
+  /**
+   * Roles granted PII access (policy `allow_pii: true`). Defaults to the
+   * legacy demo behaviour, where only `admin` may read PII.
+   */
+  piiAccessRoles?: readonly string[];
 }
 
 interface ValidationState {
@@ -68,6 +75,7 @@ export class SQLValidator {
   private tableMetadata?: Record<string, TableMetadata>;
   private piiColumns: Set<string>;
   private piiColumnsByTable?: Record<string, Set<string>>;
+  private readonly piiAccessRoles: readonly string[];
 
   constructor(options: SQLValidatorOptions = {}) {
     this.parser = new Parser();
@@ -97,6 +105,7 @@ export class SQLValidator {
     this.tableMetadata = options.tableMetadata;
     this.piiColumns = options.piiColumns ?? PII_COLUMNS;
     this.piiColumnsByTable = options.piiColumnsByTable;
+    this.piiAccessRoles = options.piiAccessRoles ?? DEFAULT_PII_ACCESS_ROLES;
   }
 
   /**
@@ -421,12 +430,8 @@ export class SQLValidator {
     const state: ValidationState = {
       role,
       allowedTables: this.roleAllowedTables
-        ? getAllowedTablesFromMap(
-            role,
-            this.roleAllowedTables,
-            this.extraAllowedViews
-          )
-        : getAllowedTablesForRole(role, this.extraAllowedViews),
+        ? getAllowedTablesFromMap(role, this.roleAllowedTables)
+        : getAllowedTablesForRole(role),
       tablesAccessed: new Set<string>(),
       columnsAccessed: new Set<string>(),
       functionsUsed: new Set<string>(),
@@ -835,7 +840,7 @@ export class SQLValidator {
       }
     }
 
-    if (hasWildcard && state.role !== "admin") {
+    if (hasWildcard && !roleHasPiiAccess(state.role, this.piiAccessRoles)) {
       // Check both local tables and any base tables referenced in this query
       const candidateTables = new Set<string>([
         ...localBaseTables,
@@ -1201,11 +1206,11 @@ export class SQLValidator {
     if (!normalized || normalized === "*") return;
     state.columnsAccessed.add(normalized);
     if (
-      state.role !== "admin" &&
+      !roleHasPiiAccess(state.role, this.piiAccessRoles) &&
       this.isRestrictedPiiColumn(normalized, state)
     ) {
       throw new Error(
-        `Access denied: column '${normalized}' contains sensitive PII and requires admin privileges.`
+        `Access denied: column '${normalized}' contains sensitive PII and requires PII access (allow_pii) for this role.`
       );
     }
   }
@@ -1265,7 +1270,7 @@ export class SQLValidator {
     if (node.type === "column_ref") {
       const colName = this.extractColumnName(node.column).toLowerCase();
       if (colName === "*") {
-        if (state.role !== "admin") {
+        if (!roleHasPiiAccess(state.role, this.piiAccessRoles)) {
           throw new Error(
             `Wildcard column reference '*' inside expressions is prohibited for role '${state.role}'.`
           );

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main", "master"]
+    branches: ["**"]
   pull_request:
 
 jobs:
@@ -78,11 +78,12 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
-      - name: Provision PostgreSQL schema, seed data, and roles
+      - name: Provision PostgreSQL schema, seed data, roles, and row-level security
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/01-schema.sql
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/02-roles.sql
+          PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/03-rls.sql
 
       - name: Run live PostgreSQL integration test suite
         env:
