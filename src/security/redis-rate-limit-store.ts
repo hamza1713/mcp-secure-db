@@ -45,6 +45,16 @@ if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) 
 return total
 `;
 
+/** Pause before retrying a failed initial connection, so an outage does not trigger a connection storm. */
+const CONNECT_RETRY_BACKOFF_MS = 1000;
+
+let redisModule: Promise<typeof import("@redis/client")> | null = null;
+/** Loads @redis/client once per process. */
+function loadRedisModule(): Promise<typeof import("@redis/client")> {
+  redisModule ??= import("@redis/client");
+  return redisModule;
+}
+
 const sha1 = (s: string) => crypto.createHash("sha1").update(s, "utf8").digest("hex");
 const CONSUME_SHA = sha1(CONSUME_SCRIPT);
 const ADD_ROWS_SHA = sha1(ADD_ROWS_SCRIPT);
@@ -71,7 +81,9 @@ type MinimalRedisClient = {
 export class RedisRateLimitStore implements RateLimitStore {
   readonly kind = "redis" as const;
   private client: MinimalRedisClient | null = null;
-  private connecting: Promise<MinimalRedisClient> | null = null;
+  private connecting: Promise<void> | null = null;
+  private lastConnectFailureAt = 0;
+  private clientCount = 0;
   private readonly prefix: string;
   private readonly queryWindowMs: number;
   private readonly rowWindowMs: number;
@@ -86,32 +98,56 @@ export class RedisRateLimitStore implements RateLimitStore {
     this.rowWindowMs = Math.round(windows.rowWindowSeconds * 1000);
   }
 
+  /**
+   * Returns the store's single client, creating it on first use. The client is
+   * never replaced while it exists: when the connection drops, node-redis
+   * reconnects on its own and commands fail fast meanwhile (offline queue off),
+   * so the limiter denies calls instead of piling up new clients. Creating a
+   * client per call under load was a measured CPU and connection leak.
+   */
   private async getClient(): Promise<MinimalRedisClient> {
-    if (this.client?.isReady) return this.client;
-    if (this.connecting) return this.connecting;
-    this.connecting = (async () => {
-      const { createClient } = await import("@redis/client");
-      const client = createClient({
-        url: this.options.url,
-        // Fail fast while disconnected instead of queueing (the limiter then fails closed).
-        disableOfflineQueue: true,
-        socket: {
-          connectTimeout: Math.round((this.options.connectTimeoutSeconds ?? 2) * 1000),
-          reconnectStrategy: (retries: number) => Math.min(100 * 2 ** retries, 2000),
-        },
-      }) as unknown as MinimalRedisClient;
-      client.on("error", () => {
-        // Errors surface through failed commands; avoid an unhandled 'error' crash.
-      });
-      await client.connect();
-      this.client = client;
-      return client;
-    })();
-    try {
-      return await this.connecting;
-    } finally {
-      this.connecting = null;
+    if (this.client) {
+      if (this.connecting) await this.connecting;
+      return this.client;
     }
+    if (Date.now() - this.lastConnectFailureAt < CONNECT_RETRY_BACKOFF_MS) {
+      throw new Error("Redis unavailable (recent connection failure; retrying shortly)");
+    }
+    const { createClient } = await loadRedisModule();
+    if (this.client) return this.getClient(); // another caller won the race
+    const client = createClient({
+      url: this.options.url,
+      // Fail fast while disconnected instead of queueing (the limiter then fails closed).
+      disableOfflineQueue: true,
+      socket: {
+        connectTimeout: Math.round((this.options.connectTimeoutSeconds ?? 2) * 1000),
+        reconnectStrategy: (retries: number) => Math.min(100 * 2 ** retries, 2000),
+      },
+    }) as unknown as MinimalRedisClient;
+    this.clientCount++;
+    client.on("error", () => {
+      // Errors surface through failed commands; avoid an unhandled 'error' crash.
+    });
+    this.client = client;
+    this.connecting = client.connect().then(
+      () => {
+        this.connecting = null;
+      },
+      (err) => {
+        this.connecting = null;
+        this.client = null;
+        this.lastConnectFailureAt = Date.now();
+        client.destroy?.();
+        throw err;
+      }
+    );
+    await this.connecting;
+    return client;
+  }
+
+  /** Number of clients this store has created (one in normal operation). */
+  get clientsCreated(): number {
+    return this.clientCount;
   }
 
   private keys(key: string) {
@@ -197,6 +233,11 @@ export class RedisRateLimitStore implements RateLimitStore {
     const client = this.client;
     this.client = null;
     if (!client) return;
+    if (this.connecting) {
+      // Still connecting (e.g. Redis down): stop reconnect attempts.
+      client.destroy?.();
+      return;
+    }
     try {
       if (client.close) await client.close();
       else if (client.quit) await client.quit();

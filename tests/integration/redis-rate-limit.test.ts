@@ -53,6 +53,32 @@ describe.skipIf(!url)("Redis rate-limit store (live)", () => {
     await limiterA.reset();
   });
 
+  it("uses a single Redis client, even under concurrency and while it reports not-ready", async () => {
+    const store = new RedisRateLimitStore({ url: url!, keyPrefix: `mcpsdb:test:single:${Date.now()}:` });
+    stores.push(store);
+    const limiter = new RateLimiter(TIERS, { store, commandTimeoutSeconds: 5 });
+    await Promise.all(Array.from({ length: 300 }, (_, i) => limiter.acquire(`p${i % 8}`, "analyst")));
+    expect(store.clientsCreated).toBe(1);
+
+    // Simulate the client briefly reporting not-ready (as during a reconnect):
+    // the store must keep using it rather than creating new clients.
+    const client = (store as any).client;
+    Object.defineProperty(client, "isReady", { get: () => false, configurable: true });
+    await Promise.all(Array.from({ length: 50 }, () => limiter.acquire("p-not-ready", "analyst")));
+    expect(store.clientsCreated).toBe(1);
+    delete (client as any).isReady;
+    await limiter.reset();
+  });
+
+  it("does not open a new connection per call while Redis is unreachable", async () => {
+    const dead = new RedisRateLimitStore({ url: "redis://127.0.0.1:1", connectTimeoutSeconds: 0.2 });
+    stores.push(dead);
+    const limiter = new RateLimiter(TIERS, { store: dead, commandTimeoutSeconds: 0.3, metrics: new MetricsRegistry() });
+    const results = await Promise.all(Array.from({ length: 100 }, () => limiter.acquire("agent", "analyst")));
+    expect(results.every((r) => !r.allowed)).toBe(true);
+    expect(dead.clientsCreated).toBe(1);
+  });
+
   it("denies (fails closed) when Redis cannot be reached", async () => {
     const metrics = new MetricsRegistry();
     const dead = new RedisRateLimitStore({

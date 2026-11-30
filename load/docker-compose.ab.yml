@@ -1,0 +1,12 @@
+# Overlay for A/B load comparisons: run both gateways from a prebuilt image.
+#
+#   docker build -t mcpsdb:candidate .
+#   GATEWAY_IMAGE=mcpsdb:candidate docker compose -f docker-compose.load.yml \
+#     -f load/docker-compose.ab.yml up -d --no-build --wait
+#
+# Alternate runs between images back to back so both see the same host load.
+services:
+  gateway-a:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE to the image under test}
+  gateway-b:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE to the image under test}

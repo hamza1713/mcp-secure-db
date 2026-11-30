@@ -17,3 +17,6 @@ tests/scratch/
 *.db-shm
 *.db-wal
 *.sqlite
+
+# CPU profiles from load/docker-compose.profile.yml (large, machine-specific)
+bench/profiles/
