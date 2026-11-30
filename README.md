@@ -410,6 +410,18 @@ Only the highest mapped role is granted; unmapped values are ignored, so a valid
 
 Matrix evidence: [E:CLAIM-010] [E:CLAIM-015] [E:CLAIM-016].
 
+The matrix shows the default settings of the built-in roles. Every capability comes from the role's policy settings, not its name, so the same rules apply to custom roles.
+
+### 6.2 Custom roles
+
+Any key under `roles` other than `public_viewer`, `analyst` and `admin` declares a custom role, such as `billing_analyst` or `security_auditor` (see `examples/policies/custom-roles.policy.yaml`) [E:CLAIM-069]:
+
+- Names must match `^[a-z][a-z0-9_]{1,31}$`; `unauthenticated` and `system` are reserved, and a policy may declare at most 32 roles.
+- Every role referenced by `adhoc_sql.allowed_roles` or a template's `allowed_roles` must be declared.
+- API keys (`MCP_SECURE_DB_API_KEYS`), `--stdio-role`, and the OAuth role map can name custom roles. A credential for a role the active policy does not define fails closed, and an OAuth role map that targets an undefined role stops the server at startup.
+- OAuth tokens can grant a custom role through the scope `db:role:<name>`. When one identity maps to several roles, the highest `rank` wins.
+- On PostgreSQL, a custom role must set `pg_role`. At startup the gateway checks that its database user can assume every granted role's `pg_role` and refuses to start otherwise [E:CLAIM-070].
+
 > **Insecure Demo Flag Warning:** Setting `MCP_SECURE_DB_INSECURE_DEMO=true` allows requests *without* credentials to fall back to `public_viewer` for local inspector demos [E:CLAIM-017]. This weakens default-deny metadata protection and must **never** be enabled in shared or untrusted environments. Invalid tokens still fail closed even when this flag is set [E:CLAIM-017].
 
 ---
@@ -599,6 +611,8 @@ The image is a multi-stage `node:24-slim` build that runs as non-root `appuser` 
 | `MCP_SECURE_DB_API_KEYS` | unset | JSON array of API keys (`token` or 64-hex `tokenSha256`, `principal`, `role`) matched with constant-time SHA-256 [E:CLAIM-053] |
 | `MCP_SECURE_DB_INSECURE_DEMO` | `false` | Allows credential-less callers to act as `public_viewer` outside `NODE_ENV=production`. **Never enable on shared hosts** [E:CLAIM-017] |
 | `MCP_SECURE_DB_AUDIT_PATH` | `./data/audit.jsonl` | Override path for the persistent rotating hash-chained JSONL audit log [E:CLAIM-055] [E:CLAIM-060] |
+| `MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS` | `0` | Seconds to keep serving (with `/readyz` at `503`) after a shutdown signal [E:CLAIM-072] |
+| `MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS` | `25` | Seconds to wait for in-flight tool calls before closing [E:CLAIM-072] |
 | `MCP_SECURE_DB_AUDIT_MAX_FILES` | `5` | Rotated audit segments to keep; `0` keeps all [E:CLAIM-068] |
 | `MCP_SECURE_DB_AUDIT_HMAC_KEY` | unset (`sha256` chain) | Optional secret key upgrading audit log chaining to keyed `HMAC-SHA256` verified by `--verify-audit` [E:CLAIM-060] |
 | `MCP_SECURE_DB_METRICS_TOKEN` | unset | Optional dedicated Bearer token for scraping `GET /metrics` (otherwise requires `admin` RBAC credentials) [E:CLAIM-061] |
@@ -691,8 +705,11 @@ Per-role policy fields:
 | `views` | `[]` | Views the role may read. A view is readable **only** by the roles that list it [E:CLAIM-066] |
 | `allow_pii` | `true` for `admin`, otherwise `false` | Whether the role may read PII columns [E:CLAIM-065] |
 | `bypass_tenant_requirement` | `false` for every role | Lets the role query without a verified tenant when `tenant_isolation.require_tenant_id` is on. No role, including `admin`, bypasses tenant isolation unless this is set [E:CLAIM-067] |
-| `pg_role` | `mcp_viewer` / `mcp_analyst` / `mcp_admin` | PostgreSQL role used via `SET LOCAL ROLE` |
-| `rate_limit` | see 8.4 | Per-role query and row budgets |
+| `can_read_audit` | `true` for `admin`, otherwise `false` | May use `get_security_audit_log`, the `red_team_security_audit` prompt and `GET /metrics` [E:CLAIM-069] |
+| `rank` | 10 / 20 / 30 for viewer / analyst / admin, 15 for custom roles | Precedence when one identity maps to several roles [E:CLAIM-069] |
+| `pg_role` | `mcp_viewer` / `mcp_analyst` / `mcp_admin`; required for custom roles on PostgreSQL | PostgreSQL role used via `SET LOCAL ROLE` [E:CLAIM-070] |
+| `rate_limit` | see 8.4 (custom roles default to the analyst tier) | Per-role query and row budgets |
+| `validation_rate_limit` | built-in defaults (custom roles: analyst tier) | Budget for `verify_query_safety` dry runs |
 
 Set `adhoc_sql.enabled: false` in `policy.yaml` to hide `execute_analytical_sql` and `verify_query_safety` and restrict callers exclusively to pre-approved parameterized templates (`examples/policies/postgres-templates-only.policy.yaml`) [E:CLAIM-058]. Plaintext database passwords and `connection_string` keys are rejected by schema validation; reference credentials via `connection_string_env` [E:CLAIM-056].
 
@@ -723,7 +740,9 @@ To authenticate `stdio` against `MCP_SECURE_DB_API_KEYS` instead of `--stdio-rol
 In HTTP mode, operational endpoints provide liveness, readiness, and zero-dependency Prometheus observability without leaking table or column metadata [E:CLAIM-059] [E:CLAIM-061]:
 
 - `GET /healthz` — unauthenticated process liveness (`200 OK`).
-- `GET /readyz` — unauthenticated engine readiness check (`200 OK` when ready, `503 Service Unavailable` when degraded; includes SQLite worker pool counts when applicable).
+- `GET /readyz` — unauthenticated engine readiness check (`200 OK` when ready, `503 Service Unavailable` when degraded or shutting down; includes SQLite worker pool counts when applicable).
+
+**Graceful shutdown.** On `SIGTERM` or `SIGINT` the server reports `503` on `/readyz`, waits `MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS` so load balancers stop routing to it, refuses new tool calls with a retryable `ServerShuttingDown` error, waits up to `MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS` for in-flight calls to finish, then closes the HTTP server and the database engine. A second signal exits immediately [E:CLAIM-072].
 - `GET /metrics` — authenticated Prometheus text exposition (`401`/`403` unless caller supplies `admin` credentials, `MCP_SECURE_DB_METRICS_TOKEN`, or explicit `MCP_SECURE_DB_METRICS_PUBLIC=true`), reporting low-cardinality request/block counters, AST & execution latency histograms, worker terminations, and audit chain sequence [E:CLAIM-061].
 
 ### 11.8 Tamper-evident audit verification & 60-second showcase
@@ -755,7 +774,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 325 automated tests across 25 test files [E:CLAIM-048]:
+The test suite includes 351 automated tests across 27 test files [E:CLAIM-048]:
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].

@@ -66,7 +66,7 @@ function quoteIdent(name) {
 }
 
 const allConfiguredTables = new Set();
-for (const roleKey of ["public_viewer", "analyst", "admin"]) {
+for (const roleKey of Object.keys(roleAllowedTables || {})) {
   for (const tbl of (roleAllowedTables[roleKey] || [])) {
     allConfiguredTables.add(String(tbl).toLowerCase());
   }

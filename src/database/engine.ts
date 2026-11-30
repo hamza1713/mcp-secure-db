@@ -292,12 +292,9 @@ export class SecureDatabaseEngine {
         piiColumnsList: [...piiColumns],
         piiColumnsByTable: serializedPiiByTable,
         piiAutoTagPatterns: activePolicy.pii.autoTagPatternSources,
-        roleAllowedTables: {
-          unauthenticated: [...roleAllowedTables.unauthenticated],
-          public_viewer: [...roleAllowedTables.public_viewer],
-          analyst: [...roleAllowedTables.analyst],
-          admin: [...roleAllowedTables.admin],
-        },
+        roleAllowedTables: Object.fromEntries(
+          Object.entries(roleAllowedTables).map(([role, tables]) => [role, [...tables]])
+        ),
         extraAllowedViews: this.extraAllowedViews,
         piiAccessRoles: [...activePolicy.piiAccessRoles],
         maxPageCount: this.maxPageCount,
@@ -880,7 +877,6 @@ export class SecureDatabaseEngine {
     if (!allowed.has(normalized)) return null;
     const table = tableMetadata[normalized];
     if (!table) return null;
-    if (table.adminOnly && role !== "admin") return null;
 
     const visibleColumns = table.columns
       .filter((c) => roleHasPiiAccess(role, this.getActivePolicy().piiAccessRoles) || !c.isPII)
@@ -913,8 +909,7 @@ export class SecureDatabaseEngine {
       Object.entries(tableMetadata)
         .filter(
           ([name, meta]) =>
-            allowed.has(name.toLowerCase()) &&
-            (role === "admin" || !meta.adminOnly)
+            allowed.has(name.toLowerCase())
         )
         .map(([name, meta]) => [
           name,

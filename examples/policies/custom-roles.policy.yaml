@@ -1,0 +1,61 @@
+# Custom roles on the built-in SaaS demo SQLite database.
+#
+# Any key under `roles` other than public_viewer / analyst / admin declares a
+# custom role. Each role's capabilities come from its own settings, never from
+# its name:
+#   tables / views              what the role may read (default deny)
+#   allow_pii                   may read PII columns
+#   can_read_audit              may use get_security_audit_log and GET /metrics
+#   bypass_tenant_requirement   may query without a verified tenant
+#   rank                        precedence when one identity maps to several roles
+#   rate_limit / validation_rate_limit
+#   pg_role                     PostgreSQL role for SET LOCAL ROLE (required for
+#                               custom roles on the postgres engine)
+#
+# Validate with:
+#   node dist/cli.js --validate-policy --config examples/policies/custom-roles.policy.yaml
+#
+# Try a custom role over stdio:
+#   node dist/cli.js --transport stdio --config examples/policies/custom-roles.policy.yaml --stdio-role billing_analyst
+version: 1
+
+engine:
+  type: sqlite
+  statement_timeout_ms: 5000
+
+adhoc_sql:
+  enabled: true
+  allowed_roles: [analyst, admin, billing_analyst]
+
+roles:
+  public_viewer:
+    tables: [customers]
+  analyst:
+    tables: [customers, api_usage]
+  admin:
+    tables: [customers, api_usage, security_incidents, api_keys]
+    allow_pii: true
+  # Finance team: billing data including billing emails, nothing else
+  billing_analyst:
+    tables: [customers]
+    allow_pii: true
+    rank: 25
+    rate_limit:
+      max_queries_per_minute: 30
+      max_rows_per_hour: 5000
+  # Security reviewers: audit log and metrics only, no table access
+  security_auditor:
+    tables: []
+    can_read_audit: true
+
+pii:
+  columns:
+    customers: [billing_email, stripe_customer_id]
+    security_incidents: [client_ip]
+    api_keys: [webhook_secret]
+
+templates:
+  - name: plan_mix
+    description: Count customers on each subscription plan
+    allowed_roles: [billing_analyst, analyst, admin]
+    sql: SELECT plan, COUNT(*) AS customers FROM customers GROUP BY plan ORDER BY customers DESC LIMIT 20

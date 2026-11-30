@@ -187,9 +187,12 @@ export class PostgresQueryEngine implements QueryEngine {
         DEFAULT_POSTGRES_OPTIONS.roleTableAllowlist,
     };
 
-    // Validate custom PG roles from policy against identifier injection
-    for (const roleKey of ["public_viewer", "analyst", "admin"] as const) {
-      const pgRole = this.policy.roles[roleKey].pgRole;
+    // Validate every policy role's PostgreSQL role against identifier injection
+    for (const [roleKey, roleDef] of Object.entries(this.policy.roles)) {
+      const pgRole = roleDef.pgRole;
+      if (!pgRole && roleDef.tables.length === 0 && roleDef.views.length === 0) {
+        continue; // role grants nothing on this engine
+      }
       if (!SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
         throw new Error(
           `ConfigurationError: invalid PostgreSQL role identifier '${pgRole}'.`
@@ -236,7 +239,7 @@ export class PostgresQueryEngine implements QueryEngine {
     this.pool.on("error", (err) => {
       this.audit.log({
         principal: "postgres-pool",
-        role: "admin",
+        role: "system",
         tool: "postgres_pool",
         query: "IDLE_CLIENT_ERROR",
         status: "ERROR",
@@ -336,7 +339,39 @@ export class PostgresQueryEngine implements QueryEngine {
     }
 
     if (this.policy.mode === "file") {
+      await this.verifyRoleMemberships();
       await this.introspectSchema();
+    }
+  }
+
+  /**
+   * Fails startup unless the gateway's database user can SET ROLE into the
+   * pg_role of every policy role that is granted tables or views.
+   */
+  private async verifyRoleMemberships(): Promise<void> {
+    const needed = [
+      ...new Set(
+        Object.values(this.policy.roles)
+          .filter((r) => r.tables.length > 0 || r.views.length > 0)
+          .map((r) => r.pgRole)
+      ),
+    ];
+    if (needed.length === 0) return;
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query<{ rolname: string; member: boolean }>(
+        "SELECT rolname, pg_has_role(current_user, oid, 'MEMBER') AS member FROM pg_roles WHERE rolname = ANY($1::text[])",
+        [needed]
+      );
+      const ok = new Set(rows.filter((r) => r.member).map((r) => r.rolname));
+      const missing = needed.filter((n) => !ok.has(n));
+      if (missing.length > 0) {
+        throw new Error(
+          `ConfigurationError: the gateway database user is not a member of PostgreSQL role(s) ${missing.join(", ")}. Create them and run GRANT <role> TO <gateway user>.`
+        );
+      }
+    } finally {
+      client.release();
     }
   }
 
@@ -361,7 +396,14 @@ export class PostgresQueryEngine implements QueryEngine {
   public buildSessionInitSql(
     role: Exclude<UserRole, "unauthenticated">
   ): string[] {
-    const pgRole = this.policy.roles[role]?.pgRole ?? PG_ROLE_FOR[role];
+    const pgRole =
+      (Object.hasOwn(this.policy.roles, role) ? this.policy.roles[role].pgRole : "") ||
+      (Object.hasOwn(PG_ROLE_FOR, role) ? PG_ROLE_FOR[role] : "");
+    if (!pgRole || !SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
+      throw new Error(
+        `ConfigurationError: role '${role}' has no valid PostgreSQL role (pg_role).`
+      );
+    }
     const quotedSchemas = this.options.allowedSchemas
       .map((s) => `"${s}"`)
       .join(", ");
@@ -754,8 +796,7 @@ export class PostgresQueryEngine implements QueryEngine {
     return Object.values(this.tableMetadata)
       .filter(
         (tbl) =>
-          allowed.has(tbl.name.toLowerCase()) &&
-          (role === "admin" || !tbl.adminOnly)
+          allowed.has(tbl.name.toLowerCase())
       )
       .map((tbl) => ({
         name: tbl.name,
@@ -777,7 +818,6 @@ export class PostgresQueryEngine implements QueryEngine {
     if (!allowed.has(normalized)) return null;
     const table = this.tableMetadata[normalized];
     if (!table) return null;
-    if (table.adminOnly && role !== "admin") return null;
 
     const visibleColumns = table.columns
       .filter((c) => roleHasPiiAccess(role, this.policy.piiAccessRoles) || !c.isPII)
@@ -809,8 +849,7 @@ export class PostgresQueryEngine implements QueryEngine {
       Object.entries(this.tableMetadata)
         .filter(
           ([name, meta]) =>
-            allowed.has(name.toLowerCase()) &&
-            (role === "admin" || !meta.adminOnly)
+            allowed.has(name.toLowerCase())
         )
         .map(([name, meta]) => [
           name,

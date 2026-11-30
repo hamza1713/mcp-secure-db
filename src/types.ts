@@ -2,11 +2,15 @@
  * Core types and interfaces for mcp-secure-db
  */
 
-export type UserRole =
-  | "unauthenticated"
-  | "public_viewer"
-  | "analyst"
-  | "admin";
+/** Roles every policy has (empty grants unless configured). */
+export type BuiltinRole = "public_viewer" | "analyst" | "admin";
+
+/**
+ * A caller's role: `unauthenticated`, a built-in role, or a custom role
+ * declared in the policy file. `(string & {})` keeps literal autocompletion
+ * while allowing policy-defined names.
+ */
+export type UserRole = "unauthenticated" | BuiltinRole | (string & {});
 
 export type AuthSource = "oauth" | "token" | "stdio_local" | "insecure_demo" | "none";
 

@@ -150,7 +150,7 @@ docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 
 | Signal | Detail |
 | :--- | :--- |
-| Automated tests | Full suite passing across 25 files, TypeScript typecheck clean (verified locally on 30 Nov 2026, Node 24.12) [E:CLAIM-048]. Live PostgreSQL integration suite runs in CI (not re-run for this review). |
+| Automated tests | Full suite passing across 27 files, TypeScript typecheck clean (verified locally on 30 Nov 2026, Node 24.12) [E:CLAIM-048]. The live PostgreSQL integration suite also passes against a local PostgreSQL 17 container and runs in CI. |
 | Adversarial testing | 32-vector public bypass corpus, 32-vector self red-team, 31 PostgreSQL-specific attacks (`DO $$`, `COPY TO PROGRAM`, data-modifying CTEs…). |
 | Differential testing | 80+ queries run through both the validator and real SQLite to prove they never disagree in an unsafe direction. |
 | Fuzzing | 300 seeded random/mutated queries; anything the validator allows must execute safely. |
@@ -209,7 +209,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | :-: | :--- | :--- |
 | 5 | Rate limiter is in-memory per process — budgets reset on restart and aren't shared across replicas. | Pluggable store (Redis) for limits and row budgets. |
 | 6 | Audit log is a local file written synchronously (`appendFileSync`); no off-box sink. | Async writer + forwarding to SIEM / object storage with WORM retention. |
-| 7 | Fixed three-role model (`public_viewer`, `analyst`, `admin`). | Allow custom roles in the policy file. |
+| 7 | ~~Fixed three-role model (`public_viewer`, `analyst`, `admin`).~~ | ✅ Fixed: custom roles with their own grants, PII access, audit access, rank and rate limits [E:CLAIM-069]. |
 | 8 | No load/soak testing — benchmarks cover validator latency only. | k6/Artillery tests against Postgres; publish throughput and pool-sizing guidance. |
 | 9 | Secrets come from env vars only. | Support Vault / AWS / GCP secret managers; key rotation for API keys and the audit HMAC key. |
 | 10 | No policy hot-reload. | Reload with validation and atomic rollback (already on the roadmap). |
@@ -220,7 +220,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | :-: | :--- | :--- |
 | 11 | Only SQLite and PostgreSQL. Most analytics lives in Snowflake, BigQuery, Redshift, MySQL, Databricks. | Add adapters behind the existing `QueryEngine` interface — biggest commercial unlock. |
 | 12 | ~~Minor doc drift: README §14 said "single serialized SQLite worker" though a 1–8 worker pool exists; Dockerfile's default `CMD` differed from the compose command.~~ | ✅ Fixed — README and Dockerfile now use the CLI entrypoint and describe the worker pool. |
-| 13 | Not published as an npm package or container image; no versioned releases or changelog for users. | Publish `mcp-secure-db` to npm and GHCR with semver tags. |
+| 13 | Not published as an npm package or container image; no versioned releases or changelog for users. | 🟠 Package is now publish-ready and smoke-tested in CI [E:CLAIM-071]; release automation to npm and GHCR is planned. |
 | 14 | No admin UI or audit dashboard. | Optional Grafana dashboard JSON for `/metrics`; simple audit viewer. |
 | 15 | `node:sqlite` is still experimental in Node.js. | Fine for demos; recommend PostgreSQL for production. |
 

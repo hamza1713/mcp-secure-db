@@ -9,12 +9,13 @@ import { loadPolicyFromFile } from "./policy/loader.js";
 import { verifyAuditLogChain, verifyAuditLogFile } from "./database/audit.js";
 import { createSecureMcpServer } from "./index.js";
 import { VERSION } from "./version.js";
+import { claimProcessShutdown, installGracefulShutdown } from "./lifecycle/shutdown.js";
 
-const VALID_STDIO_ROLES = new Set<AuthenticatedRole>([
-  "public_viewer",
-  "analyst",
-  "admin",
-]);
+// This entry point installs its own graceful shutdown for the instance it runs.
+claimProcessShutdown();
+
+const BUILTIN_STDIO_ROLES = ["public_viewer", "analyst", "admin"];
+const STDIO_ROLE_NAME_REGEX = /^[a-z][a-z0-9_]{1,31}$/;
 
 function printHelp(): void {
   process.stderr.write(`mcp-secure-db v${VERSION} — Zero-Trust SQL MCP Gateway
@@ -124,9 +125,9 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     const candidate = values["stdio-role"].toLowerCase() as AuthenticatedRole;
-    if (!VALID_STDIO_ROLES.has(candidate)) {
+    if (!STDIO_ROLE_NAME_REGEX.test(candidate)) {
       process.stderr.write(
-        `[mcp-secure-db] Invalid --stdio-role '${values["stdio-role"]}'. Expected public_viewer, analyst, or admin.\n`
+        `[mcp-secure-db] Invalid --stdio-role '${values["stdio-role"]}'. Expected a role name defined in the policy.\n`
       );
       process.exit(1);
     }
@@ -156,6 +157,16 @@ async function main(): Promise<void> {
 
   const policy = configPath ? loadPolicyFromFile(configPath) : undefined;
 
+  if (stdioRole) {
+    const knownRoles = policy ? Object.keys(policy.roles) : BUILTIN_STDIO_ROLES;
+    if (!knownRoles.includes(stdioRole)) {
+      process.stderr.write(
+        `[mcp-secure-db] Invalid --stdio-role '${stdioRole}'. Expected one of: ${knownRoles.join(", ")}.\n`
+      );
+      process.exit(1);
+    }
+  }
+
   if (values["validate-policy"]) {
     if (!policy) {
       process.stderr.write(
@@ -173,11 +184,7 @@ async function main(): Promise<void> {
       );
       // Build synthetic table metadata for all declared tables so offline AST checks succeed
       const declaredTableMeta: Record<string, any> = {};
-      const allTables = new Set([
-        ...policy.roleAllowedTables.public_viewer,
-        ...policy.roleAllowedTables.analyst,
-        ...policy.roleAllowedTables.admin,
-      ]);
+      const allTables = new Set(Object.values(policy.roleAllowedTables).flat());
       for (const tbl of allTables) {
         const piiCols = [...(policy.pii.explicitColumnsByTable[tbl] ?? [])];
         declaredTableMeta[tbl] = {
@@ -251,7 +258,11 @@ async function main(): Promise<void> {
     const instance = createSecureMcpServer({ policy });
     try {
       const compiled = await instance.validateTemplates();
-      const adminTables = instance.engine.getTables("admin");
+      // Every table visible to at least one policy role
+      const seen = new Set<string>();
+      const adminTables = Object.keys(policy.roles)
+        .flatMap((role) => instance.engine.getTables(role))
+        .filter((t) => !seen.has(t.name) && seen.add(t.name) !== undefined);
       process.stdout.write(
         JSON.stringify(
           {
@@ -328,11 +339,15 @@ async function main(): Promise<void> {
   // Eagerly initialize engine introspection and validate all declared templates at boot
   await instance.validateTemplates();
 
-  const shutdown = () => {
-    void instance.engine.close().finally(() => process.exit(0));
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+  installGracefulShutdown({
+    inflight: instance.inflight,
+    steps: [
+      ...(transport === "http"
+        ? [{ name: "close server", run: () => instance.server.close() }]
+        : []),
+      { name: "close engine", run: () => instance.engine.close() },
+    ],
+  });
 
   if (transport === "stdio") {
     const envToken = process.env.MCP_SECURE_DB_TOKEN?.trim();
