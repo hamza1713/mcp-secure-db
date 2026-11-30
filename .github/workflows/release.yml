@@ -1,0 +1,224 @@
+name: Release
+
+# On every push to main, release-please keeps a release PR up to date (version
+# bump + CHANGELOG from Conventional Commits). Merging that PR tags a release,
+# and the jobs below publish it: npm package, GHCR container image, Helm chart.
+#
+# Run it by hand (Actions > Release > Run workflow) for a dry run: everything
+# is built and checked, nothing is published.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check everything without publishing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          # A PAT (or GitHub App token) lets CI run on the release PR; the
+          # default token works but GitHub does not trigger workflows from it.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  plan:
+    needs: release-please
+    # always() so this also runs on workflow_dispatch, when release-please is skipped.
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.release_created == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+      owner: ${{ steps.plan.outputs.owner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
+      - id: plan
+        run: |
+          VERSION="$(node -p 'require("./package.json").version')"
+          {
+            echo "ref=${{ needs.release-please.outputs.tag_name || github.sha }}"
+            echo "version=${VERSION}"
+            echo "owner=${GITHUB_REPOSITORY_OWNER,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release plan: version ${VERSION}, dry run: ${DRY_RUN}" >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: plan
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run deps:verify
+      - run: pnpm audit --audit-level=high
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - name: Check versions agree (package.json, Chart.yaml version and appVersion)
+        run: |
+          V="${{ needs.plan.outputs.version }}"
+          grep -qE "^version: ${V}( |$)" charts/mcp-secure-db/Chart.yaml
+          grep -qE "^appVersion: \"${V}\"" charts/mcp-secure-db/Chart.yaml
+
+  npm:
+    needs: [plan, verify]
+    if: always() && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build:cli
+      - name: Smoke-test the packed tarball
+        run: |
+          PACK_DIR="$(mktemp -d)"
+          pnpm pack --pack-destination "$PACK_DIR"
+          cd "$(mktemp -d)"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$PACK_DIR"/mcp-secure-db-*.tgz
+          test "$(npx --no-install mcp-secure-db --version)" = "mcp-secure-db ${{ needs.plan.outputs.version }}"
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --dry-run --provenance --access public
+          else
+            npm publish --provenance --access public
+          fi
+
+  image:
+    needs: [plan, verify]
+    if: always() && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: env.DRY_RUN != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ needs.plan.outputs.owner }}/mcp-secure-db
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.plan.outputs.version }}
+            type=semver,pattern={{major}},value=v${{ needs.plan.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=mcp-secure-db
+            org.opencontainers.image.licenses=MIT
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.DRY_RUN != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Attest build provenance
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ needs.plan.outputs.owner }}/mcp-secure-db
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  chart:
+    needs: [plan, image]
+    if: always() && needs.image.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: Package the chart
+        run: |
+          helm lint charts/mcp-secure-db
+          helm package charts/mcp-secure-db --destination dist-chart
+          ls dist-chart
+      - name: Push the chart to GHCR (OCI)
+        if: env.DRY_RUN != 'true'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push dist-chart/mcp-secure-db-${{ needs.plan.outputs.version }}.tgz oci://ghcr.io/${{ needs.plan.outputs.owner }}/charts
+      - name: Keep the packaged chart
+        uses: actions/upload-artifact@v4
+        with:
+          name: helm-chart
+          path: dist-chart/*.tgz

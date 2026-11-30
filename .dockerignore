@@ -1,0 +1,21 @@
+# Keep the build context small and free of local secrets and data.
+.git
+.github
+.env
+.env.*
+!.env.example
+node_modules
+dist
+.mcp-use
+coverage
+data
+bench
+charts
+docs
+tests
+load
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log

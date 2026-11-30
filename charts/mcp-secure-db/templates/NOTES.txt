@@ -1,0 +1,22 @@
+mcp-secure-db {{ .Chart.AppVersion }} is deployed as {{ include "mcp-secure-db.fullname" . }}.
+
+Policy: {{ include "mcp-secure-db.policyPath" . }}
+Rate-limit store: {{ .Values.rateLimit.store | default "from policy" }}
+
+Check it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "mcp-secure-db.fullname" . }} 8000:{{ .Values.service.port }}
+  curl -s http://127.0.0.1:8000/healthz
+  curl -s http://127.0.0.1:8000/readyz
+
+MCP clients connect to http://{{ include "mcp-secure-db.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp
+{{- if and (not (include "mcp-secure-db.secretName" .)) (not .Values.config.oauthIssuer) }}
+
+No Secret and no OAuth issuer are configured, so there are no credentials and
+every MCP call is refused (fail closed). Set secrets.existingSecret,
+secrets.values.MCP_SECURE_DB_API_KEYS, or config.oauthIssuer.
+{{- end }}
+{{- if not .Values.audit.persistence.enabled }}
+
+The audit log is in an emptyDir and is lost when a pod is deleted. Enable
+audit.persistence, or export audit events with OpenTelemetry (config.otel.enabled).
+{{- end }}

@@ -600,6 +600,24 @@ docker run --rm -p 8000:8000 mcp-secure-db
 
 The image is a multi-stage `node:24-slim` build that runs as non-root `appuser` (UID 1001) on port 8000 [E:CLAIM-011].
 
+### Install a release (npm, container image, Helm)
+
+Each release publishes the same version three ways (see [docs/RELEASING.md](docs/RELEASING.md)):
+
+```bash
+# CLI / stdio server
+npm install -g mcp-secure-db
+
+# Container image (linux/amd64 and linux/arm64)
+docker run --rm -p 8000:8000 ghcr.io/hamza1713/mcp-secure-db:<version>
+
+# Kubernetes
+helm install mcp-secure-db oci://ghcr.io/hamza1713/charts/mcp-secure-db --version <version> \
+  --set secrets.existingSecret=mcp-secure-db
+```
+
+The chart runs the gateway read-only and non-root, with `/healthz` and `/readyz` probes and a shutdown grace period that covers the drain timeout. It refuses to render more than one replica unless `rateLimit.store=redis`, so rate limits hold across pods. See `charts/mcp-secure-db/values.yaml` for every setting.
+
 ---
 
 ## 10. Configuration Reference

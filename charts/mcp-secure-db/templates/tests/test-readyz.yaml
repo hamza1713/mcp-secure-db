@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "mcp-secure-db.fullname" . }}-test
+  labels:
+    {{- include "mcp-secure-db.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    # Reuses the gateway image (it has Node), so the test needs no extra image.
+    - name: smoke
+      image: {{ include "mcp-secure-db.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      env:
+        - name: BASE_URL
+          value: "http://{{ include "mcp-secure-db.fullname" . }}:{{ .Values.service.port }}"
+        - name: TEST_API_KEY
+          value: {{ .Values.tests.apiKey | quote }}
+        - name: TEST_QUERY
+          value: {{ .Values.tests.query | quote }}
+      command:
+        - node
+        - -e
+        - |
+          const base = process.env.BASE_URL;
+          const fail = (msg) => { console.error("FAIL:", msg); process.exit(1); };
+          async function callTool(headers) {
+            const res = await fetch(base + "/mcp", {
+              method: "POST",
+              headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+                params: { name: "execute_analytical_sql", arguments: { query: process.env.TEST_QUERY } } }),
+            });
+            const text = await res.text();
+            const line = text.split("\n").find((l) => l.startsWith("data: "));
+            return JSON.parse(line ? line.slice(6) : text);
+          }
+          (async () => {
+            for (const path of ["/healthz", "/readyz"]) {
+              const res = await fetch(base + path);
+              console.log(path, res.status, await res.text());
+              if (!res.ok) fail(path + " returned " + res.status);
+            }
+            const anon = await callTool({});
+            const anonText = anon.result?.content?.[0]?.text ?? JSON.stringify(anon);
+            console.log("without credentials:", anonText.slice(0, 200));
+            if (!anon.result?.isError || !anonText.includes("AuthenticationRequired")) fail("unauthenticated call was not refused");
+            if (process.env.TEST_API_KEY) {
+              const ok = await callTool({ authorization: "Bearer " + process.env.TEST_API_KEY });
+              const okText = ok.result?.content?.[0]?.text ?? JSON.stringify(ok);
+              console.log("with API key:", okText.slice(0, 200));
+              if (ok.result?.isError || !("rowCount" in JSON.parse(okText))) fail("authorized query did not return rows");
+            }
+            console.log("PASS");
+          })().catch((err) => fail(err.stack || String(err)));

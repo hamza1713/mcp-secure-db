@@ -1,0 +1,32 @@
+# Used by `ct install` in CI: two replicas with an inline policy, exercising
+# the policy ConfigMap, the PodDisruptionBudget and the multi-replica guard.
+replicaCount: 2
+rateLimit:
+  store: memory
+  allowPerReplicaMemory: true
+policy:
+  content: |
+    version: 1
+    engine:
+      type: sqlite
+      statement_timeout_ms: 5000
+    adhoc_sql:
+      enabled: true
+      allowed_roles: [analyst]
+      default_limit: 100
+      max_rows: 1000
+    roles:
+      analyst:
+        tables: [customers]
+        rate_limit:
+          max_queries_per_minute: 60
+          max_rows_per_hour: 10000
+secrets:
+  values:
+    MCP_SECURE_DB_API_KEYS: '[{"token":"ci-only-analyst-key","principal":"ci@chart.test","role":"analyst"}]'
+tests:
+  apiKey: ci-only-analyst-key
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi

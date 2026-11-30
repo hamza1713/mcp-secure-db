@@ -1,0 +1,20 @@
+{{- if and .Values.audit.persistence.enabled (not .Values.audit.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mcp-secure-db.fullname" . }}-audit
+  labels:
+    {{- include "mcp-secure-db.labels" . | nindent 4 }}
+  annotations:
+    # Keep the audit trail when the release is uninstalled.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml .Values.audit.persistence.accessModes | nindent 4 }}
+  {{- with .Values.audit.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.audit.persistence.size }}
+{{- end }}

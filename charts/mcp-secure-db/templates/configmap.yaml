@@ -1,0 +1,11 @@
+{{- if and .Values.policy.content (not .Values.policy.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcp-secure-db.fullname" . }}-policy
+  labels:
+    {{- include "mcp-secure-db.labels" . | nindent 4 }}
+data:
+  policy.yaml: |-
+    {{- .Values.policy.content | nindent 4 }}
+{{- end }}
