@@ -33,6 +33,11 @@ import {
 import { SecurityContext, UserRole } from "./types.js";
 import { VERSION } from "./version.js";
 import type { RateLimitStore } from "./security/rate-limit-store.js";
+import {
+  noopTelemetry,
+  Telemetry,
+  telemetryFromEnv,
+} from "./observability/telemetry.js";
 import { RedisRateLimitStore } from "./security/redis-rate-limit-store.js";
 import {
   InflightTracker,
@@ -69,6 +74,8 @@ export interface CreateSecureMcpServerOptions {
   oauth?: OAuthProvider<SecureDbOAuthUser> | null;
   /** Shared store for rate limits (overrides the policy's rate_limiting.store). */
   rateLimitStore?: RateLimitStore;
+  /** OpenTelemetry export (defaults to MCP_SECURE_DB_OTEL_ENABLED settings). */
+  telemetry?: Telemetry;
   rateLimiter?: RateLimiter;
   validationLimiter?: RateLimiter;
   metrics?: MetricsRegistry;
@@ -84,6 +91,7 @@ export interface SecureMcpServerInstance {
   rateLimitStore?: RateLimitStore;
   /** Closes resources owned by this instance other than the engine (e.g. Redis). */
   closeResources: () => Promise<void>;
+  telemetry: Telemetry;
   engine: QueryEngine;
   policy: ResolvedPolicy;
   rbac: RBACManager;
@@ -202,6 +210,24 @@ function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undef
   return new RedisRateLimitStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
 }
 
+/** Summarises a tool result for its trace span (error class and row count). */
+function toolSpanOutcome(result: any): { isError: boolean; errorType?: string; returnedRows?: number } {
+  const text: string | undefined = result?.content?.[0]?.text;
+  if (result?.isError) {
+    const match = typeof text === "string" ? /^([A-Za-z][A-Za-z0-9_]{0,63})\b/.exec(text) : null;
+    return { isError: true, errorType: match?.[1] ?? "tool_error" };
+  }
+  if (typeof text === "string" && text.startsWith("{")) {
+    try {
+      const body = JSON.parse(text);
+      if (typeof body?.rowCount === "number") return { isError: false, returnedRows: body.rowCount };
+    } catch {
+      // not JSON
+    }
+  }
+  return { isError: false };
+}
+
 /** True when the role may read the audit log tool and /metrics. */
 function roleCanReadAudit(policy: ResolvedPolicy, role: UserRole): boolean {
   return Object.hasOwn(policy.roles, role) && policy.roles[role].canReadAudit;
@@ -231,6 +257,13 @@ export function createSecureMcpServer(
   const inflight = new InflightTracker();
 
   const rateLimitStore = options.rateLimitStore ?? rateLimitStoreForPolicy(policy);
+  const telemetry =
+    options.telemetry ?? telemetryFromEnv({ serviceVersion: VERSION, metrics: activeMetrics });
+  // Only attach the audit export sink when telemetry is configured.
+  const detachAuditSink =
+    telemetry === noopTelemetry
+      ? () => {}
+      : activeAudit.addSink((entry) => telemetry.emitAudit(entry));
   const limiterOptions = (namespace: string) => ({
     namespace,
     metrics: activeMetrics,
@@ -602,9 +635,23 @@ export function createSecureMcpServer(
     }
 
     const release = inflight.enter();
+    const args = (ctx.params.arguments ?? {}) as Record<string, unknown>;
+    const span = telemetry.startToolSpan({
+      tool: toolName,
+      role: secCtx.role,
+      principal: secCtx.principal,
+      sessionId: (ctx as any).session?.sessionId,
+      traceparent: (ctx.params as any)?._meta?.traceparent,
+      dbSystem: policy.engine.type === "postgres" ? "postgresql" : "sqlite",
+      queryText: typeof args.query === "string" ? args.query : undefined,
+    });
+    let outcome: ReturnType<typeof toolSpanOutcome> = { isError: true, errorType: "exception" };
     try {
-      return await next();
+      const result = await next();
+      outcome = toolSpanOutcome(result);
+      return result;
     } finally {
+      span.end(outcome);
       release();
     }
   });
@@ -1482,8 +1529,11 @@ Verify that blocked attempts are recorded in the audit log.`,
     server,
     inflight,
     rateLimitStore,
+    telemetry,
     closeResources: async () => {
+      detachAuditSink();
       await rateLimitStore?.close();
+      await telemetry.shutdown();
     },
     engine,
     policy,
