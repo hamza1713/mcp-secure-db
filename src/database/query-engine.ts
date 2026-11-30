@@ -49,11 +49,23 @@ export interface FilteredCatalogEntry {
   redactedPiiColumnCount: number;
 }
 
+export interface PgPoolStats {
+  /** Configured maximum connections. */
+  max: number;
+  /** Open connections (idle + in use). */
+  total: number;
+  idle: number;
+  /** Queries waiting for a free connection. */
+  waiting: number;
+}
+
 export interface QueryEngine {
   init(): Promise<void>;
   healthCheck(): Promise<boolean>;
   getActivePolicy(): ResolvedPolicy;
   getPoolStats?(): SqliteWorkerPoolStats;
+  /** PostgreSQL connection pool usage (PostgreSQL engine only). */
+  getPgPoolStats?(): PgPoolStats;
   validate(sql: string, role: UserRole): ValidationResult;
   executeQuery(
     sql: string,

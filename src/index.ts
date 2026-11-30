@@ -514,7 +514,7 @@ export function createSecureMcpServer(
     // With a shared store, the gateway cannot serve queries while it is down.
     const storeReady = rateLimitStore ? await queryRateLimiter.ping() : true;
     const ready = engineReady && storeReady;
-    const poolStats = engine.getPoolStats?.();
+    const poolStats = engine.getPoolStats?.() ?? engine.getPgPoolStats?.();
     return c.json(
       {
         status: ready ? "ready" : "not_ready",
@@ -586,6 +586,7 @@ export function createSecureMcpServer(
 
     activeMetrics.setAuditChainSeq(activeAudit.getChainState().seq);
     activeMetrics.setSqlitePoolStats(engine.getPoolStats?.() ?? null);
+    activeMetrics.setPgPoolStats(engine.getPgPoolStats?.() ?? null);
     return c.text(activeMetrics.renderPrometheus(), 200, {
       "content-type": "text/plain; version=0.0.4; charset=utf-8",
       "cache-control": "no-store",

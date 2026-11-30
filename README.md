@@ -752,6 +752,10 @@ In HTTP mode, operational endpoints provide liveness, readiness, and zero-depend
 
 **OpenTelemetry traces and audit export.** With `MCP_SECURE_DB_OTEL_ENABLED=true`, each MCP tool call becomes a `SERVER` span named `tools/call <tool>`, using the OpenTelemetry GenAI/MCP attribute names (`mcp.method.name`, `gen_ai.tool.name`, `gen_ai.operation.name=execute_tool`, `mcp.session.id`, `error.type`) plus `db.system.name` and `db.response.returned_rows` [E:CLAIM-075]. A caller's W3C `traceparent` in `params._meta` continues its trace. Principals appear only as hashes, and SQL text is attached only with `MCP_SECURE_DB_OTEL_INCLUDE_SQL=true`, after redaction. Every signed audit entry is also exported as an OTLP log record carrying `seq`, `prevHash` and `entryHash`, so a SIEM can spot gaps [E:CLAIM-076]. Export is best effort; the local hash-chained file stays the record of truth, and failed exports are counted in `mcp_secure_db_telemetry_export_failures_total`. Those MCP attribute names are still marked "Development" upstream and may change. When telemetry is off, no OpenTelemetry code is loaded.
 
+**Load testing.** `docker-compose.load.yml` runs two gateway replicas behind nginx with PostgreSQL and Redis, and `load/k6/gateway.js` drives template, ad-hoc, must-refuse and mixed workloads. Method, results from one laptop, and sizing guidance are in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md); a short smoke run executes in CI [E:CLAIM-078]. PostgreSQL pool usage is exported as `mcp_secure_db_pg_pool_connections`, and queries that cannot get a connection are audited and counted [E:CLAIM-079].
+
+**Identity providers.** Setup for Keycloak (verified in CI), Okta, Entra ID and Auth0 is in [docs/OAUTH_IDP_SETUP.md](docs/OAUTH_IDP_SETUP.md) [E:CLAIM-077].
+
 **Graceful shutdown.** On `SIGTERM` or `SIGINT` the server reports `503` on `/readyz`, waits `MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS` so load balancers stop routing to it, refuses new tool calls with a retryable `ServerShuttingDown` error, waits up to `MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS` for in-flight calls to finish, then closes the HTTP server and the database engine. A second signal exits immediately [E:CLAIM-072].
 - `GET /metrics` — authenticated Prometheus text exposition (`401`/`403` unless caller supplies `admin` credentials, `MCP_SECURE_DB_METRICS_TOKEN`, or explicit `MCP_SECURE_DB_METRICS_PUBLIC=true`), reporting low-cardinality request/block counters, AST & execution latency histograms, worker terminations, and audit chain sequence [E:CLAIM-061].
 
@@ -784,7 +788,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 372 automated tests across 28 test files [E:CLAIM-048]:
+The test suite includes 373 automated tests across 28 test files [E:CLAIM-048]:
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].

@@ -125,3 +125,30 @@ jobs:
           REDIS_TEST_URL: redis://localhost:6379
           KEYCLOAK_URL: http://localhost:8080
         run: pnpm run test:integration
+
+  load-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start the load-test stack (two gateways, nginx, PostgreSQL, Redis)
+        run: docker compose -f docker-compose.load.yml up --build -d --wait
+
+      - name: Run the k6 smoke scenario
+        run: |
+          mkdir -p bench/load
+          docker compose -f docker-compose.load.yml --profile k6 run --rm k6 run \
+            -e SCENARIO=smoke -e RESULT_FILE=/results/ci-smoke.json /scripts/gateway.js
+
+      - name: Keep the smoke summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-smoke-summary
+          path: bench/load/ci-smoke.json
+          if-no-files-found: ignore
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.load.yml down -v

@@ -1,0 +1,20 @@
+{
+  "scenario": "mixed",
+  "targetRatePerSecond": 300,
+  "duration": "60s",
+  "requests": 13894,
+  "achievedRatePerSecond": 225.19600361056337,
+  "httpFailedRate": 0,
+  "checksPassedRate": 0.9562760903987333,
+  "wrongOutcomes": 1215,
+  "latencyMs": {
+    "p50": 2794.670307,
+    "p90": 3123.3100615000003,
+    "p95": 3194.2214552,
+    "max": 4685.431791
+  },
+  "allowedP95Ms": 3206.05033305,
+  "deniedP95Ms": 157.80003,
+  "droppedIterations": 4106,
+  "thresholdsPassed": false
+}
