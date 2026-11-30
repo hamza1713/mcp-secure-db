@@ -63,6 +63,7 @@
     "prepack": "pnpm run build:cli"
   },
   "dependencies": {
+    "@redis/client": "6.3.1",
     "dotenv": "18.0.9",
     "libpg-query": "18.2.4",
     "mcp-use": "2.12.2",
