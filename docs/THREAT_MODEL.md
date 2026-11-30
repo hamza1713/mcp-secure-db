@@ -60,18 +60,27 @@ Each defensive layer is designed with explicit boundaries:
 
 ## 4. OWASP MCP & LLM Top 10 Coverage
 
+### 4.1 OWASP MCP Top 10 (2025, beta)
+
+Risk names and order follow the official [OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/) project page, which is still in its beta phase, so names may change before a final release (mapping checked November 2026). Status meanings: `ADDRESSED` = the server has a control for the risk inside its own boundary; `PARTIAL` = the server reduces the risk but part of it sits with the client, host or organization; `OUT_OF_SCOPE` = the risk is outside what a single MCP server can control.
+
+| OWASP ID | Risk Name | Status | What this server does | What it does not do |
+| :--- | :--- | :--- | :--- | :--- |
+| **MCP01:2025** | Token Mismanagement & Secret Exposure | `PARTIAL` | Policy schema rejects plaintext database credentials [E:CLAIM-056]; audit log redacts sensitive literals [E:CLAIM-045]; constant-time API-key verification and demo tokens gated behind an explicit flag [E:CLAIM-053]. | No secret-manager integration or automatic token rotation; tokens come from the environment. |
+| **MCP02:2025** | Privilege Escalation via Scope Creep | `ADDRESSED` | Default-deny roles [E:CLAIM-017]; per-role tool, resource and prompt masking on the MCP wire [E:CLAIM-015] [E:CLAIM-053]; column-level PII blocking per role [E:CLAIM-020]. | Scope expiry and access reviews belong to the identity provider. |
+| **MCP03:2025** | Tool Poisoning | `PARTIAL` | Tool names, descriptions and schemas are static in source code and cannot be changed at runtime by callers; exact-pinned dependencies [E:CLAIM-038]. | Does not inspect or protect clients from poisoned tools served by other MCP servers. |
+| **MCP04:2025** | Software Supply Chain Attacks & Dependency Tampering | `PARTIAL` | Exact semver pins verified against lockfile integrity hashes in CI [E:CLAIM-038]; frozen-lockfile Docker build [E:CLAIM-011]. | No signed releases, SBOM or provenance attestation yet. |
+| **MCP05:2025** | Command Injection & Execution | `ADDRESSED` | SQL is the only command surface: lexical scanner [E:CLAIM-004] [E:CLAIM-005], AST validator and SQLite authorizer reject mutating and administrative statements [E:CLAIM-006], function allowlists [E:CLAIM-018], read-only engine settings [E:CLAIM-026]. No shell or filesystem tools are exposed. | Logic within an allowed read-only query is not judged for intent. |
+| **MCP06:2025** | Prompt Injection via Contextual Payloads | `PARTIAL` | Every result set is tagged `untrustedData: true` with a notice [E:CLAIM-046]; writes are blocked, so injected text cannot be persisted through this server [E:CLAIM-006]. | Cannot stop a client model from following instructions hidden in data its role may read. |
+| **MCP07:2025** | Insufficient Authentication & Authorization | `ADDRESSED` | Default-deny authentication [E:CLAIM-017]; OIDC/JWT provider for the HTTP transport [E:CLAIM-064]; per-call authorization on tools, resources and prompts [E:CLAIM-053]; tenant isolation through verified tenant IDs [E:CLAIM-062]. | Static demo tokens exist for local testing and must not be used in shared deployments [E:CLAIM-053]. |
+| **MCP08:2025** | Lack of Audit and Telemetry | `ADDRESSED` | Hash-chained, tamper-evident JSONL audit log with a verify command [E:CLAIM-060]; redaction of sensitive literals [E:CLAIM-045]; authenticated Prometheus metrics and request-correlated structured logs [E:CLAIM-061]. | No remote SIEM sink yet (roadmap); local disk compromise remains a risk. |
+| **MCP09:2025** | Shadow MCP Servers | `OUT_OF_SCOPE` | Health and readiness probes support inventory and monitoring [E:CLAIM-059]. | Discovering unapproved servers is an organizational inventory task. |
+| **MCP10:2025** | Context Injection & Over-Sharing | `PARTIAL` | Default and maximum row limits [E:CLAIM-007]; per-principal row budgets [E:CLAIM-044]; column-level PII controls [E:CLAIM-020]; tenant-scoped queries [E:CLAIM-062]. | Over-sharing within columns a role is allowed to read, and inference across queries, remain possible. |
+
+### 4.2 OWASP Top 10 for LLM Applications (2025)
+
 | Risk Identifier | Risk Name | Project Status | Mitigation & Architecture |
 | :--- | :--- | :--- | :--- |
-| **MCP-01** | Token / Credential Theft | `COVERED` | Default-deny authentication [E:CLAIM-017]; sensitive literal scrubbing from persistent audit logs [E:CLAIM-045]; no credentials stored in client responses. |
-| **MCP-02** | Excessive Tool Permissions | `COVERED` | Least-privilege RBAC tool masking [E:CLAIM-006]; unauthenticated callers see zero data tools. |
-| **MCP-03** | Lack of Input Validation | `COVERED` | Recursive AST validation [E:CLAIM-004], SQLite authorizer [E:CLAIM-026], strict function/table allowlists [E:CLAIM-018]. |
-| **MCP-04** | Resource Exhaustion (DoS) | `COVERED` | Hard worker-thread deadline termination [E:CLAIM-025], V8 heap memory bounds, sliding-window rate limiting [E:CLAIM-044]. |
-| **MCP-05** | Insecure Defaults | `COVERED` | Default-deny authentication [E:CLAIM-017]; `MCP_SECURE_DB_INSECURE_DEMO=true` required for demo fallback and documented as insecure. |
-| **MCP-06** | Insufficient Audit Logging | `COVERED` | Dual-tier logging: in-memory ring buffer plus append-only redacted JSONL persistent log (`data/audit.jsonl`) [E:CLAIM-045]. |
-| **MCP-07** | State / Data Mutation | `COVERED` | Enforced read-only at validator, authorizer (`SQLITE_READ` only), and engine (`query_only = ON`, `enableDefensive(true)`) [E:CLAIM-026]. |
-| **MCP-08** | Insecure Protocol Deserialization | `PARTIAL` | Framework-level JSON-RPC serialization handled by pinned `mcp-use@2.12.2` [E:CLAIM-001]. Schema input validated via Zod schemas. |
-| **MCP-09** | Confused Deputy Attacks | `COVERED` | Principal and role propagated through all validation, authorizer, and result-check layers. |
-| **MCP-10** | Untrusted Output Injection | `COVERED` | Responses explicitly marked with `untrustedData: true` and prompt safety notices [E:CLAIM-046]. |
 | **LLM-01** | Prompt Injection (Indirect) | `PARTIAL` | Database writes disabled; untrusted data tags applied [E:CLAIM-046]. Full mitigation requires client-side context isolation. |
 | **LLM-02** | Sensitive Information Disclosure | `COVERED` | Three-layer PII defense (AST check, authorizer check, result-level value scanning) [E:CLAIM-020]. |
 | **LLM-03** | Supply Chain Vulnerabilities | `COVERED` | Pinned exact semver dependencies, lockfile verification, and zero audit advisories [E:CLAIM-038]. |

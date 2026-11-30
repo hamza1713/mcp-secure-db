@@ -249,7 +249,7 @@ Validate your own policy:
 node dist/cli.js --validate-policy --config examples/policies/multi-tenant-saas.policy.yaml
 ```
 
-Further reading: `README.md` (full spec), `docs/THREAT_MODEL.md`, `docs/TECHNICAL_REPORT.md`, `docs/CLAIMS.md`.
+Further reading: `README.md` (overview), `docs/REFERENCE.md` (full spec), `docs/DECISIONS.md`, `docs/THREAT_MODEL.md`, `docs/TECHNICAL_REPORT.md`, `docs/CLAIMS.md`.
 
 ---
 

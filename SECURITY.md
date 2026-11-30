@@ -35,7 +35,7 @@ In scope:
 - Authentication flaws in API-key or OAuth/JWT handling (`src/security/rbac.ts`, `src/security/oauth-provider.ts`).
 - Disagreement between the validator and the database engine that results in unsafe execution.
 
-Out of scope (documented limitations, see README "Limitations and Non-Goals"):
+Out of scope (documented limitations, see "Limitations and Non-Goals" in docs/REFERENCE.md):
 
 - A prompt-injected agent reading data its authenticated role is legitimately allowed to read.
 - Statistical inference over columns a role is permitted to query.
