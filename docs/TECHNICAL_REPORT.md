@@ -147,8 +147,9 @@ The system explicitly analyzes the convergence of:
 
 ### 5.2 OWASP Coverage Summary
 The threat model evaluates all OWASP MCP Top 10 and OWASP LLM Top 10 risks [E:CLAIM-047]:
-- `COVERED`: Token theft (MCP-01), Excessive tool permissions (MCP-02), Input validation (MCP-03), DoS (MCP-04), Insecure defaults (MCP-05), Audit logging (MCP-06), State mutation (MCP-07), Confused deputy (MCP-09), Untrusted output (MCP-10), Sensitive info disclosure (LLM-02), Supply chain (LLM-03), Improper output handling (LLM-05), Excessive agency (LLM-06), Unbounded consumption (LLM-10).
-- `PARTIAL`: Insecure protocol deserialization (MCP-08), Indirect prompt injection (LLM-01).
+- OWASP MCP Top 10 (official 2025 beta list): `ADDRESSED` for MCP02 privilege escalation, MCP05 command injection, MCP07 authentication and authorization, and MCP08 audit and telemetry; `PARTIAL` for MCP01 secrets, MCP03 tool poisoning, MCP04 supply chain, MCP06 contextual prompt injection, and MCP10 over-sharing; `OUT_OF_SCOPE` for MCP09 shadow servers. See `docs/THREAT_MODEL.md` section 4.1.
+- OWASP LLM Top 10 `COVERED`: Sensitive info disclosure (LLM-02), Supply chain (LLM-03), Improper output handling (LLM-05), Excessive agency (LLM-06), Unbounded consumption (LLM-10).
+- OWASP LLM Top 10 `PARTIAL`: Indirect prompt injection (LLM-01).
 - `OUT_OF_SCOPE`: Model poisoning (LLM-04), System prompt leakage (LLM-07), Vector weaknesses (LLM-08), Misinformation (LLM-09).
 
 ---
