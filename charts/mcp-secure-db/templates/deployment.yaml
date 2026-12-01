@@ -51,6 +51,10 @@ spec:
         - name: gateway
           image: {{ include "mcp-secure-db.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The image has no ENTRYPOINT, so `args` alone would replace its CMD.
+          command:
+            - node
+            - dist/cli.js
           args:
             - --config
             - {{ include "mcp-secure-db.policyPath" . | quote }}
