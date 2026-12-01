@@ -1,5 +1,10 @@
 import { loadModule, parseSync, scanSync } from "libpg-query";
-import { TableMetadata, UserRole, ValidationResult } from "../types.js";
+import {
+  AGGREGATE_ONLY_ERROR_PREFIX,
+  ALLOWED_GROUP_AGGREGATES,
+  GROUP_SIZE_COLUMN,
+} from "./group-size.js";
+import { TableMetadata, UserRole, ValidationResult, TransformedOutput } from "../types.js";
 import { DEFAULT_TABLE_METADATA } from "../database/seed.js";
 import {
   ALLOWED_FUNCTIONS_POSTGRES,
@@ -100,6 +105,14 @@ export interface PostgresAstValidatorOptions {
    * legacy demo behaviour, where only `admin` may read PII.
    */
   piiAccessRoles?: readonly string[];
+  /** Roles/grants that get pii.transforms columns masked instead of blocked. */
+  piiTransformRoles?: readonly string[];
+  /** table -> column -> transform kind (lowercase). */
+  piiTransforms?: Record<string, Record<string, TransformedOutput["kind"]>>;
+  /** Roles/grants limited to k-thresholded aggregates on protected tables. */
+  aggregateOnlyRoles?: readonly string[];
+  /** Protected table -> entity key column (lowercase). */
+  groupProtectedTables?: Record<string, string>;
 }
 
 interface PgValidationState {
@@ -111,6 +124,8 @@ interface PgValidationState {
   cteCount: number;
   compoundCount: number;
   joinCount: number;
+  /** Masked PII outputs with their 1-based projection position. */
+  transformed: Array<TransformedOutput & { position: number }>;
 }
 
 interface PgColRefInfo {
@@ -168,6 +183,280 @@ export class PostgresAstValidator {
     this.piiColumns = options.piiColumns ?? PII_COLUMNS;
     this.piiColumnsByTable = options.piiColumnsByTable ?? {};
     this.piiAccessRoles = options.piiAccessRoles ?? DEFAULT_PII_ACCESS_ROLES;
+    this.piiTransformRoles = new Set(options.piiTransformRoles ?? []);
+    this.piiTransforms = options.piiTransforms ?? {};
+    this.aggregateOnlyRoles = new Set(options.aggregateOnlyRoles ?? []);
+    this.groupProtectedTables = options.groupProtectedTables ?? {};
+  }
+
+  private readonly aggregateOnlyRoles: ReadonlySet<string>;
+  private readonly groupProtectedTables: Record<string, string>;
+
+  /** True when every column reference sits inside an allowed, non-window aggregate. */
+  private onlyAggregatedPg(node: any): boolean {
+    if (!node || typeof node !== "object") return true;
+    if (Array.isArray(node)) return node.every((n) => this.onlyAggregatedPg(n));
+    if (node.SubLink || node.SelectStmt || node.ColumnRef) return false;
+    if (node.FuncCall) {
+      const fc = node.FuncCall;
+      if (fc.over) return false;
+      const parts = Array.isArray(fc.funcname) ? fc.funcname : [];
+      const name = String(parts[parts.length - 1]?.String?.sval ?? "").toLowerCase();
+      if (ALLOWED_GROUP_AGGREGATES.has(name)) return true;
+      return this.onlyAggregatedPg(fc.args) && !fc.agg_star;
+    }
+    return Object.values(node).every((v) => this.onlyAggregatedPg(v));
+  }
+
+  /** Every RangeVar relation name in the tree (lowercase, with repeats). */
+  private collectRangeVars(node: any, out: string[] = []): string[] {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const n of node) this.collectRangeVars(n, out);
+      return out;
+    }
+    if (node.RangeVar) out.push(String(node.RangeVar.relname || "").toLowerCase());
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") this.collectRangeVars(v, out);
+    }
+    return out;
+  }
+
+  /** Raw (case-preserved) alias or name of the protected relation in the outer FROM. */
+  private findRawAlias(from: any, table: string): string | undefined {
+    if (!from || typeof from !== "object") return undefined;
+    if (Array.isArray(from)) {
+      for (const f of from) {
+        const hit = this.findRawAlias(f, table);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    if (from.RangeVar && String(from.RangeVar.relname || "").toLowerCase() === table) {
+      return String(from.RangeVar.alias?.aliasname || from.RangeVar.relname);
+    }
+    if (from.JoinExpr) {
+      return this.findRawAlias(from.JoinExpr.larg, table) ?? this.findRawAlias(from.JoinExpr.rarg, table);
+    }
+    return undefined;
+  }
+
+  /**
+   * For aggregate-only roles reading a protected table: refuses row-level
+   * output and inserts COUNT(DISTINCT <alias>.<entity_key>) before the outer
+   * FROM. libpg-query has no deparser, so the insertion point comes from the
+   * scanner (first FROM at parenthesis depth 0), and the result is parsed again
+   * and compared with the original tree: anything but the one extra target is
+   * refused.
+   */
+  private applyGroupSize(
+    sql: string,
+    selectStmt: any,
+    state: PgValidationState
+  ): { sql: string; column: string } | undefined {
+    if (!this.aggregateOnlyRoles.has(state.role)) return undefined;
+    const used = [...state.tablesAccessed].filter((t) => this.groupProtectedTables[t]);
+    if (used.length === 0) return undefined;
+    const refuse = (why: string): never => {
+      throw new Error(`${AGGREGATE_ONLY_ERROR_PREFIX} ${used.join(", ")}: ${why}`);
+    };
+    if (typeof selectStmt.op === "string" && selectStmt.op !== "SETOP_NONE") {
+      refuse("UNION, INTERSECT and EXCEPT are not allowed.");
+    }
+    const cteNames = new Set<string>(
+      (selectStmt.withClause?.ctes ?? []).map((c: any) => String(c?.CommonTableExpr?.ctename || "").toLowerCase())
+    );
+    const topLevel = this.collectRelations(selectStmt.fromClause, cteNames).filter(
+      (r) => r.table && this.groupProtectedTables[r.table]
+    );
+    const everywhere = this.collectRangeVars(selectStmt).filter((t) => this.groupProtectedTables[t]);
+    if (everywhere.length !== topLevel.length) {
+      refuse("protected tables may only appear in the outer FROM clause, not in CTEs or subqueries.");
+    }
+    if (topLevel.length !== 1) refuse("join at most one protected table per query.");
+    const targets: any[] = Array.isArray(selectStmt.targetList) ? selectStmt.targetList : [];
+    if (targets.length === 0) refuse("list the aggregates to return.");
+    const groupKeys = new Set(
+      (Array.isArray(selectStmt.groupClause) ? selectStmt.groupClause : []).map((g: any) =>
+        JSON.stringify(this.stripPgLocations(g))
+      )
+    );
+    for (const t of targets) {
+      const rt = t?.ResTarget;
+      if (typeof rt?.name === "string" && rt.name.toLowerCase() === GROUP_SIZE_COLUMN) {
+        refuse(`'${GROUP_SIZE_COLUMN}' is a reserved output name.`);
+      }
+      if (!rt?.val || this.isDirectStarColumnRef(rt.val)) refuse("SELECT * is not allowed.");
+      if (groupKeys.has(JSON.stringify(this.stripPgLocations(rt.val)))) continue;
+      if (!this.onlyAggregatedPg(rt.val)) {
+        refuse(
+          "return only GROUP BY columns and aggregates (COUNT, SUM, AVG, MIN, MAX); row-level values, window functions and value-collecting aggregates are not allowed."
+        );
+      }
+    }
+
+    const table = topLevel[0].table!;
+    const alias = this.findRawAlias(selectStmt.fromClause, table) ?? table;
+    const q = (id: string) => `"${id.replace(/"/g, '""')}"`;
+    const insertion = `, COUNT(DISTINCT ${q(alias)}.${q(this.groupProtectedTables[table])}) AS ${GROUP_SIZE_COLUMN} `;
+
+    const bytes = Buffer.from(sql, "utf8");
+    let depth = 0;
+    let fromByte = -1;
+    for (const tok of scanSync(sql).tokens) {
+      if (tok.text === "(") depth++;
+      else if (tok.text === ")") depth--;
+      else if (depth === 0 && tok.text.toUpperCase() === "FROM" && tok.keywordName === "RESERVED_KEYWORD") {
+        fromByte = tok.start;
+        break;
+      }
+    }
+    if (fromByte < 0) refuse("could not find the outer FROM clause.");
+    const rewritten = Buffer.concat([
+      bytes.subarray(0, fromByte),
+      Buffer.from(insertion, "utf8"),
+      bytes.subarray(fromByte),
+    ]).toString("utf8");
+
+    let reparsed: any;
+    try {
+      reparsed = (parseSync(rewritten) as any)?.stmts?.[0]?.stmt?.SelectStmt;
+    } catch {
+      refuse("could not add the group-size check safely.");
+    }
+    const newTargets: any[] = reparsed?.targetList ?? [];
+    const last = newTargets[newTargets.length - 1]?.ResTarget;
+    const sameOtherwise =
+      newTargets.length === targets.length + 1 &&
+      last?.name === GROUP_SIZE_COLUMN &&
+      JSON.stringify(this.stripPgLocations({ ...reparsed, targetList: newTargets.slice(0, -1) })) ===
+        JSON.stringify(this.stripPgLocations(selectStmt));
+    if (!sameOtherwise) refuse("could not add the group-size check safely.");
+    return { sql: rewritten, column: GROUP_SIZE_COLUMN };
+  }
+
+  private readonly piiTransformRoles: ReadonlySet<string>;
+  private readonly piiTransforms: Record<string, Record<string, TransformedOutput["kind"]>>;
+
+  /** alias -> base table for the FROM clause (undefined for CTEs and subqueries). */
+  private collectRelations(
+    from: any,
+    activeCtes: Set<string>,
+    out: Array<{ alias: string; table?: string }> = []
+  ): Array<{ alias: string; table?: string }> {
+    if (!from || typeof from !== "object") return out;
+    if (Array.isArray(from)) {
+      for (const f of from) this.collectRelations(f, activeCtes, out);
+      return out;
+    }
+    if (from.RangeVar) {
+      const rel = String(from.RangeVar.relname || "").toLowerCase();
+      const alias = String(from.RangeVar.alias?.aliasname || rel).toLowerCase();
+      out.push({ alias, table: activeCtes.has(rel) ? undefined : rel });
+    } else if (from.JoinExpr) {
+      this.collectRelations(from.JoinExpr.larg, activeCtes, out);
+      this.collectRelations(from.JoinExpr.rarg, activeCtes, out);
+    } else if (from.RangeSubselect) {
+      out.push({ alias: String(from.RangeSubselect.alias?.aliasname || "").toLowerCase() });
+    }
+    return out;
+  }
+
+  /** See SQLValidator.tryTransformProjection: masked PII is allowed only here. */
+  private tryTransformTarget(
+    resTarget: any,
+    position: number,
+    selectStmt: any,
+    state: PgValidationState,
+    activeCtes: Set<string>
+  ): boolean {
+    if (!this.piiTransformRoles.has(state.role)) return false;
+    if (roleHasPiiAccess(state.role, this.piiAccessRoles)) return false;
+    const fields = resTarget?.val?.ColumnRef?.fields;
+    if (!Array.isArray(fields)) return false;
+    const parts = fields.map((f: any) => f?.String?.sval);
+    if (parts.some((p: unknown) => typeof p !== "string") || parts.length < 1 || parts.length > 2) {
+      return false;
+    }
+    const colName = String(parts[parts.length - 1]).toLowerCase();
+    const qualifier = parts.length === 2 ? String(parts[0]).toLowerCase() : "";
+    const relations = this.collectRelations(selectStmt.fromClause, activeCtes);
+    let candidates: string[];
+    if (qualifier) {
+      const rel = relations.find((r) => r.alias === qualifier);
+      if (!rel?.table) return false;
+      candidates = [rel.table];
+    } else {
+      candidates = relations
+        .map((r) => r.table)
+        .filter((t): t is string => !!t && !!this.piiTransforms[t]?.[colName]);
+    }
+    if (candidates.length !== 1) return false;
+    const table = candidates[0];
+    const kind = this.piiTransforms[table]?.[colName];
+    if (!kind || !state.allowedTables.has(table)) return false;
+    if (!this.isPiiColumn(colName, [table])) return false;
+    state.columnsAccessed.add(colName);
+    state.transformed.push({
+      output: typeof resTarget.name === "string" && resTarget.name ? resTarget.name : colName,
+      table,
+      column: colName,
+      kind,
+      position,
+    });
+    return true;
+  }
+
+  /** See SQLValidator.checkTransformedOutputUse. */
+  private checkTransformedOutputUse(selectStmt: any, state: PgValidationState): void {
+    if (state.transformed.length === 0) return;
+    const names = state.transformed.map((t) => t.output).join(", ");
+    if (typeof selectStmt.op === "string" && selectStmt.op !== "SETOP_NONE") {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with UNION, INTERSECT or EXCEPT.`);
+    }
+    if (Array.isArray(selectStmt.distinctClause) && selectStmt.distinctClause.length > 0) {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with DISTINCT.`);
+    }
+    if (selectStmt.limitOffset) {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with OFFSET.`);
+    }
+    const outputs = new Set(state.transformed.map((t) => t.output.toLowerCase()));
+    const positions = new Set(state.transformed.map((t) => t.position));
+    const refuse = (what: string) => {
+      throw new Error(
+        `Masked PII column ${what} can only be selected; it cannot be used to filter, join, group or sort.`
+      );
+    };
+    const walk = (node: any): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(walk);
+        return;
+      }
+      if (node.ColumnRef && Array.isArray(node.ColumnRef.fields) && node.ColumnRef.fields.length === 1) {
+        const name = String(node.ColumnRef.fields[0]?.String?.sval ?? "").toLowerCase();
+        if (outputs.has(name)) refuse(`'${name}'`);
+      }
+      for (const value of Object.values(node)) walk(value);
+    };
+    const positional = (items: any[]) => {
+      for (const item of items) {
+        const e = item?.SortBy?.node ?? item;
+        const ival = e?.A_Const?.ival;
+        if (ival && typeof ival === "object") {
+          const n = ival.ival === undefined ? 0 : Number(ival.ival);
+          if (positions.has(n)) refuse(`at position ${n}`);
+        }
+      }
+    };
+    if (Array.isArray(selectStmt.groupClause)) positional(selectStmt.groupClause);
+    if (Array.isArray(selectStmt.sortClause)) positional(selectStmt.sortClause);
+    walk(selectStmt.whereClause);
+    walk(selectStmt.groupClause);
+    walk(selectStmt.havingClause);
+    walk(selectStmt.sortClause);
+    walk(selectStmt.windowClause);
+    walk(selectStmt.fromClause);
   }
 
   public validate(
@@ -307,11 +596,15 @@ export class PostgresAstValidator {
       cteCount: 0,
       compoundCount: 0,
       joinCount: 0,
+      transformed: [],
     };
 
+    let grouped: { sql: string; column: string } | undefined;
     try {
       this.checkAstDepth(selectStmt, 0);
       this.validateSelectStmt(selectStmt, state, new Set<string>(), 0);
+      this.checkTransformedOutputUse(selectStmt, state);
+      grouped = this.applyGroupSize(trimmed, selectStmt, state);
     } catch (err: any) {
       return {
         valid: false,
@@ -326,7 +619,7 @@ export class PostgresAstValidator {
     let limitApplied: number;
     let sanitizedQuery: string;
     try {
-      const bounded = this.buildBoundedQuery(trimmed, selectStmt);
+      const bounded = this.buildBoundedQuery(grouped?.sql ?? trimmed, selectStmt);
       limitApplied = bounded.limitApplied;
       sanitizedQuery = bounded.sanitizedQuery;
     } catch (err: any) {
@@ -347,6 +640,11 @@ export class PostgresAstValidator {
       columnsAccessed: [...state.columnsAccessed],
       functionsUsed: [...state.functionsUsed],
       limitInjected: limitApplied,
+      ...(state.transformed.length > 0
+        ? { transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o) }
+        : {}),
+      orderedOutput: Array.isArray(selectStmt.sortClause) && selectStmt.sortClause.length > 0,
+      ...(grouped ? { groupSizeColumn: grouped.column } : {}),
     };
   }
 
@@ -595,11 +893,16 @@ export class PostgresAstValidator {
     // 5. SELECT targetList & wildcard protection
     let hasWildcard = false;
     if (Array.isArray(selectStmt.targetList)) {
-      for (const targetWrap of selectStmt.targetList) {
-        const resTarget = targetWrap?.ResTarget;
+      for (let tIdx = 0; tIdx < selectStmt.targetList.length; tIdx++) {
+        const resTarget = selectStmt.targetList[tIdx]?.ResTarget;
         if (!resTarget?.val) continue;
         if (this.isDirectStarColumnRef(resTarget.val)) {
           hasWildcard = true;
+        } else if (
+          nestingLevel === 0 &&
+          this.tryTransformTarget(resTarget, tIdx + 1, selectStmt, state, activeCtes)
+        ) {
+          // Masked PII output: allowed here only, checked again after the walk.
         } else {
           this.validateExpr(
             resTarget.val,

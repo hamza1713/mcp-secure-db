@@ -1,3 +1,4 @@
+import type { TransformedOutput } from "../types.js";
 import {
   QueryExecutionResult,
   SqliteWorkerPoolStats,
@@ -20,6 +21,22 @@ import {
 export interface ExecutionContextOptions {
   requestId?: string;
   tenantId?: string;
+  /**
+   * Masked PII outputs for a pre-validated statement (templates). Ad-hoc SQL
+   * gets these from its own validation.
+   */
+  piiTransforms?: TransformedOutput[];
+  /** Whether the pre-validated statement has an ORDER BY (templates). */
+  orderedOutput?: boolean;
+  /** Hidden per-group entity count to enforce (aggregate-only access). */
+  groupSizeColumn?: string;
+  /** Agent fields copied into this call's audit entries (never used for decisions). */
+  auditIdentity?: {
+    agentId?: string;
+    actChain?: string[];
+    modelClaimed?: string;
+    clientInfo?: string;
+  };
 }
 
 export interface TableSchemaInfo {

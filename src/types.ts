@@ -14,6 +14,29 @@ export type UserRole = "unauthenticated" | BuiltinRole | (string & {});
 
 export type AuthSource = "oauth" | "token" | "stdio_local" | "insecure_demo" | "none";
 
+/**
+ * Who is behind one call, resolved once from verified credentials.
+ * Agent, act chain, model and client fields are empty until agent identity
+ * (Phase 2 M1) populates them; model and client info are self-reported and
+ * never used for permission decisions.
+ */
+export interface RequestIdentity {
+  /** The human or service principal the call acts for. */
+  userPrincipal: string;
+  /** The user's role before any agent narrowing. */
+  baseRole: UserRole;
+  tenantId?: string;
+  authSource: AuthSource;
+  /** Verified agent (OAuth client) acting for the user, when known. */
+  agentId?: string;
+  /** Delegation chain from nested `act` claims, outermost actor first. */
+  actChain: string[];
+  /** Model name the client claims to run. Untrusted. */
+  modelClaimed?: string;
+  /** Client name/version from the MCP handshake. Untrusted. */
+  clientInfo?: string;
+}
+
 export interface SecurityContext {
   principal: string;
   role: UserRole;
@@ -23,6 +46,13 @@ export interface SecurityContext {
   allowedTools: string[];
   tenantId?: string;
   denialReason?: string;
+  /** Set by the request identity resolver. */
+  identity?: RequestIdentity;
+  /**
+   * Internal key every enforcement point looks permissions up by. Equals the
+   * role until agent grants exist; never written to audit, metrics or traces.
+   */
+  grantKey?: string;
 }
 
 export interface ColumnMetadata {
@@ -70,6 +100,8 @@ export interface QueryExecutionResult {
   authorizerOperations: number;
   untrustedData: boolean;
   untrustedDataNotice: string;
+  /** Groups withheld because they covered fewer than aggregates.min_group_size entities. */
+  suppressedGroups?: number;
   sandbox: {
     engine: string;
     workerThread: boolean;
@@ -99,7 +131,15 @@ export type AuditStatus =
   | "BLOCKED_RATE_LIMIT"
   | "TIMEOUT"
   | "ERROR"
-  | "ROTATION_ANCHOR";
+  | "ROTATION_ANCHOR"
+  /** Held until an approval bound to this exact request is presented. */
+  | "PENDING_APPROVAL"
+  /** Ran with a valid approval, or an approval was granted. */
+  | "APPROVED"
+  /** An approval was refused, withdrawn, or presented but invalid. */
+  | "DENIED_APPROVAL"
+  /** Break-glass started, or a query skipped an approval rule under it. */
+  | "BREAK_GLASS";
 
 export interface AuditLogEntry {
   id: string;
@@ -108,6 +148,14 @@ export interface AuditLogEntry {
   principal: string;
   /** Caller role, or "system" for entries the gateway writes itself (e.g. rotation anchors). */
   role: UserRole | "system";
+  /** Verified agent acting for the principal, when there is one. */
+  agentId?: string;
+  /** Delegation chain from nested `act` claims, outermost actor first. */
+  actChain?: string[];
+  /** Self-reported by the client; sanitized, never used for decisions. */
+  modelClaimed?: string;
+  /** Self-reported by the client; sanitized, never used for decisions. */
+  clientInfo?: string;
   tenantId?: string;
   tool?: string;
   query: string;
@@ -123,6 +171,15 @@ export interface AuditLogEntry {
   hashAlg?: "sha256" | "hmac-sha256";
 }
 
+/** A PII output column the gateway masks or tokenizes (policy pii.transforms). */
+export interface TransformedOutput {
+  /** Output column name as the client sees it. */
+  output: string;
+  table: string;
+  column: string;
+  kind: "email" | "last4" | "redact" | "tokenize";
+}
+
 export interface ValidationResult {
   valid: boolean;
   sanitizedQuery?: string;
@@ -132,4 +189,10 @@ export interface ValidationResult {
   functionsUsed?: string[];
   limitInjected?: number;
   violationReason?: string;
+  /** PII columns selected for masking (pii_mode: transform). */
+  transformedOutputs?: TransformedOutput[];
+  /** The top-level query has an ORDER BY. */
+  orderedOutput?: boolean;
+  /** Hidden per-group entity count added for aggregate-only access. */
+  groupSizeColumn?: string;
 }

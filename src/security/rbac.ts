@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { SecurityContext, UserRole } from "../types.js";
+import { GRANT_KEY_SEPARATOR } from "./identity.js";
 
 export type AuthenticatedRole = Exclude<UserRole, "unauthenticated">;
 
@@ -288,7 +289,19 @@ export class RBACManager {
 
   /** True for an authenticated role the active policy defines. */
   public isKnownRole(role: string): boolean {
-    return role !== "unauthenticated" && Object.hasOwn(this.roleTools, role);
+    // Grant keys (`role~agent`) are internal: no credential may name one as its role.
+    return (
+      role !== "unauthenticated" &&
+      !role.includes(GRANT_KEY_SEPARATOR) &&
+      Object.hasOwn(this.roleTools, role)
+    );
+  }
+
+  /** Tools a role or grant key may call. */
+  public toolsFor(roleOrGrantKey: string): string[] {
+    return Object.hasOwn(this.roleTools, roleOrGrantKey)
+      ? [...this.roleTools[roleOrGrantKey]]
+      : [...this.roleTools.unauthenticated];
   }
 
   private rankOf(role: string): number {

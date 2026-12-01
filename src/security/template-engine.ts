@@ -295,6 +295,15 @@ export function buildTemplateZodSchema(
       "Optional authentication token for local testing (disabled in NODE_ENV=production)"
     );
 
+  // Retry handle for queries held by an approval rule (ignored otherwise).
+  if (!Object.hasOwn(shape, "approval_id")) {
+    shape.approval_id = z
+      .string()
+      .max(64)
+      .optional()
+      .describe("Approval id from an earlier ApprovalRequired response, once approved");
+  }
+
   return z.object(shape);
 }
 

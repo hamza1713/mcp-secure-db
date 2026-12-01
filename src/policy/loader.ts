@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { BuiltinRole, ColumnMetadata, TableMetadata, UserRole } from "../types.js";
+import { grantKeyFor } from "../security/identity.js";
 import {
   COMPANY_ROLE_ALLOWED_TABLES,
   DEFAULT_ROLE_ALLOWED_TABLES,
@@ -18,6 +19,8 @@ import {
   RateLimitTierConfig,
 } from "../security/rate-limiter.js";
 import {
+  ApprovalLevel,
+  PiiTransformKind,
   BUILTIN_ROLE_NAMES,
   PolicyFile,
   PolicyFileSchema,
@@ -45,6 +48,192 @@ function rolesWhere(
     .map(([name]) => name);
 }
 
+export interface GrantDefinition {
+  baseRole: string;
+  agentId?: string;
+  /** Effective permissions: the base role, narrowed by the agent's entry. */
+  policy: ResolvedRolePolicy;
+  /** Tool allowlist from the agent entry; undefined means the role's tools. */
+  tools?: readonly string[];
+}
+
+export interface ResolvedAgentPolicy {
+  roles?: readonly string[];
+  maxRole?: string;
+  tables?: readonly string[];
+  tools?: readonly string[];
+  allowPii: boolean;
+  piiMode: "block" | "transform";
+  aggregateOnly: boolean;
+  canReadAudit: boolean;
+  bypassTenantRequirement: boolean;
+  rateLimit?: RateLimitTierConfig;
+  validationRateLimit?: RateLimitTierConfig;
+  allowStandalone: boolean;
+  standaloneRole?: string;
+  pgRoleFor: Record<string, string>;
+}
+
+export interface ResolvedAgentIdentity {
+  /** False when the policy has neither `agents` nor `agent_identity`: no agent handling. */
+  enabled: boolean;
+  claimOrder: ReadonlyArray<"act" | "azp" | "client_id">;
+  unknown: "deny" | "as_user";
+  maxActDepth: number;
+  directClients: readonly string[];
+}
+
+export const DISABLED_AGENT_IDENTITY: ResolvedAgentIdentity = Object.freeze({
+  enabled: false,
+  claimOrder: Object.freeze(["act", "azp", "client_id"] as const),
+  unknown: "as_user" as const,
+  maxActDepth: 4,
+  directClients: Object.freeze([] as string[]),
+});
+
+function minTier(
+  a: RateLimitTierConfig,
+  b: RateLimitTierConfig | undefined
+): RateLimitTierConfig {
+  if (!b) return { ...a };
+  return {
+    maxQueriesPerMinute: Math.min(a.maxQueriesPerMinute, b.maxQueriesPerMinute),
+    maxRowsPerHour: Math.min(a.maxRowsPerHour, b.maxRowsPerHour),
+  };
+}
+
+/**
+ * The effective permissions of `agent` acting for a user with `role`: every
+ * capability is the intersection of the two, so an agent can only narrow.
+ *
+ * PostgreSQL role: `pg_role_for` when set; otherwise the `max_role`'s pg_role
+ * when that role's grants sit entirely inside the user's (so the database
+ * enforces the narrower set too); otherwise the user's pg_role, with the
+ * narrower table list enforced by the validator and the SQLite authorizer.
+ */
+export function intersectAgentGrant(
+  roleName: string,
+  role: ResolvedRolePolicy,
+  agent: ResolvedAgentPolicy,
+  roles: Record<string, ResolvedRolePolicy>
+): ResolvedRolePolicy {
+  const max = agent.maxRole ? roles[agent.maxRole] : undefined;
+  const ceiling = new Set<string>(
+    max ? [...max.tables, ...max.views] : [...role.tables, ...role.views]
+  );
+  const agentTables = agent.tables ? new Set(agent.tables) : undefined;
+  const keep = (t: string) => ceiling.has(t) && (!agentTables || agentTables.has(t));
+
+  const roleObjects = new Set<string>([...role.tables, ...role.views]);
+  const maxNested =
+    max !== undefined &&
+    [...max.tables, ...max.views].every((t) => roleObjects.has(t)) &&
+    (!max.allowPii || role.allowPii) &&
+    max.pgRole.length > 0;
+
+  const pgRoleFor = Object.hasOwn(agent.pgRoleFor, roleName)
+    ? agent.pgRoleFor[roleName]
+    : undefined;
+
+  return {
+    tables: role.tables.filter(keep),
+    views: role.views.filter(keep),
+    pgRole: pgRoleFor ?? (maxNested ? max.pgRole : role.pgRole),
+    allowPii: role.allowPii && agent.allowPii && (max ? max.allowPii : true),
+    canReadAudit: role.canReadAudit && agent.canReadAudit && (max ? max.canReadAudit : true),
+    bypassTenantRequirement:
+      role.bypassTenantRequirement &&
+      agent.bypassTenantRequirement &&
+      (max ? max.bypassTenantRequirement : true),
+    rank: role.rank,
+    // Masked PII when both sides permit at least masking, and raw access is not granted.
+    piiTransform:
+      !(role.allowPii && agent.allowPii && (max ? max.allowPii : true)) &&
+      (role.allowPii || role.piiTransform) &&
+      (agent.allowPii || agent.piiMode === "transform") &&
+      (max ? max.allowPii || max.piiTransform : true),
+    // Aggregate-only narrows, so either side can impose it.
+    aggregateOnly: role.aggregateOnly || agent.aggregateOnly || (max ? max.aggregateOnly : false),
+    // Approving and break-glass are for people, never for an agent acting for one.
+    canApprove: false,
+    canBreakGlass: false,
+    rateLimit: minTier(max ? minTier(role.rateLimit, max.rateLimit) : role.rateLimit, agent.rateLimit),
+    validationRateLimit: minTier(
+      max ? minTier(role.validationRateLimit, max.validationRateLimit) : role.validationRateLimit,
+      agent.validationRateLimit
+    ),
+  };
+}
+
+/**
+ * Precomputes every grant key: one per role, plus one per (role, agent) pair
+ * the policy allows. Enforcement then looks up a single string per call.
+ */
+export function deriveGrants(
+  roles: Record<string, ResolvedRolePolicy>,
+  agents: Record<string, ResolvedAgentPolicy> = {}
+): Record<string, GrantDefinition> {
+  const grants: Record<string, GrantDefinition> = Object.create(null);
+  for (const [name, role] of Object.entries(roles)) {
+    grants[grantKeyFor(name)] = { baseRole: name, policy: role };
+  }
+  for (const [agentId, agent] of Object.entries(agents)) {
+    const forRoles = new Set(agent.roles ?? Object.keys(roles));
+    if (agent.allowStandalone && agent.standaloneRole) forRoles.add(agent.standaloneRole);
+    for (const roleName of forRoles) {
+      if (!Object.hasOwn(roles, roleName)) continue;
+      grants[grantKeyFor(roleName, agentId)] = {
+        baseRole: roleName,
+        agentId,
+        policy: intersectAgentGrant(roleName, roles[roleName], agent, roles),
+        ...(agent.tools ? { tools: agent.tools } : {}),
+      };
+    }
+  }
+  return grants;
+}
+
+/** Grant key for (role, agent), or undefined when the policy derived none. */
+export function findGrant(
+  policy: Pick<ResolvedPolicy, "grants">,
+  role: string,
+  agentId?: string
+): string | undefined {
+  const key = grantKeyFor(role, agentId);
+  return Object.hasOwn(policy.grants, key) ? key : undefined;
+}
+
+/** Per-grant permissions (base roles and agent grants). */
+export function grantPoliciesOf(
+  grants: Record<string, GrantDefinition>
+): Record<string, ResolvedRolePolicy> {
+  const out: Record<string, ResolvedRolePolicy> = {};
+  for (const [key, grant] of Object.entries(grants)) out[key] = grant.policy;
+  return out;
+}
+
+/**
+ * Fails startup if a grant key is missing from any role-keyed enforcement map,
+ * so a lookup can never silently fall back to "no entry".
+ */
+export function assertGrantsRegistered(policy: ResolvedPolicy): void {
+  const maps: Array<[string, Record<string, unknown>]> = [
+    ["roleAllowedTables", policy.roleAllowedTables],
+    ["rateLimits", policy.rateLimits],
+    ["validationRateLimits", policy.validationRateLimits],
+  ];
+  for (const [key, grant] of Object.entries(policy.grants)) {
+    if (!Object.hasOwn(policy.roles, grant.baseRole)) {
+      throw new Error(`Policy grant '${key}' names unknown role '${grant.baseRole}'.`);
+    }
+    for (const [name, map] of maps) {
+      if (!Object.hasOwn(map, key)) {
+        throw new Error(`Policy grant '${key}' is missing from ${name}.`);
+      }
+    }
+  }
+}
+
 export interface ResolvedRolePolicy {
   tables: readonly string[];
   views: readonly string[];
@@ -58,7 +247,59 @@ export interface ResolvedRolePolicy {
   rank: number;
   rateLimit: RateLimitTierConfig;
   validationRateLimit: RateLimitTierConfig;
+  /** Without raw PII access: return pii.transforms columns masked/tokenized. */
+  piiTransform: boolean;
+  /** Protected tables (aggregates.tables) only through k-thresholded aggregates. */
+  aggregateOnly: boolean;
+  /** May approve other people's queries. Never set on an agent grant. */
+  canApprove: boolean;
+  /** May switch on break-glass for their own direct queries. Never set on an agent grant. */
+  canBreakGlass: boolean;
 }
+
+export interface ResolvedApprovalRule {
+  name: string;
+  level: ApprovalLevel;
+  when: {
+    tables?: readonly string[];
+    agents?: readonly string[];
+    roles?: readonly string[];
+    rowLimitAbove?: number;
+    pii?: boolean;
+    outsideHours?: { start: string; end: string; timezone: string; days: readonly string[] };
+  };
+}
+
+export interface ResolvedApprovals {
+  /** False when the policy has no approvals section and break-glass is off. */
+  enabled: boolean;
+  rules: readonly ResolvedApprovalRule[];
+  ttlSeconds: number;
+  approverClients: readonly string[];
+  maxAuthAgeSeconds: number;
+  allowNonOauthApprovers: boolean;
+}
+
+export interface ResolvedBreakGlass {
+  enabled: boolean;
+  maxTtlSeconds: number;
+  minReasonLength: number;
+}
+
+export const DISABLED_APPROVALS: ResolvedApprovals = Object.freeze({
+  enabled: false,
+  rules: Object.freeze([]) as readonly ResolvedApprovalRule[],
+  ttlSeconds: 900,
+  approverClients: Object.freeze([] as string[]),
+  maxAuthAgeSeconds: 600,
+  allowNonOauthApprovers: false,
+});
+
+export const DISABLED_BREAK_GLASS: ResolvedBreakGlass = Object.freeze({
+  enabled: false,
+  maxTtlSeconds: 3600,
+  minReasonLength: 15,
+});
 
 export interface ResolvedPolicy {
   mode: "file" | "default_demo";
@@ -88,6 +329,17 @@ export interface ResolvedPolicy {
   };
   /** Every authenticated role: the built-ins plus custom roles from the policy. */
   roles: Record<string, ResolvedRolePolicy>;
+  /**
+   * Every internal grant key and the (role, agent) pair it stands for. All
+   * role-keyed maps below hold an entry per grant key, so enforcement looks up
+   * one string per call. Until agent identity exists each role is its own grant.
+   */
+  grants: Record<string, GrantDefinition>;
+  /** Agents (OAuth clients acting for users) declared in the policy. */
+  agents: Record<string, ResolvedAgentPolicy>;
+  agentIdentity: ResolvedAgentIdentity;
+  approvals: ResolvedApprovals;
+  breakGlass: ResolvedBreakGlass;
   roleAllowedTables: Record<UserRole, readonly string[]>;
   /**
    * Every configured view name. Used only to recognise views (catalog membership,
@@ -96,6 +348,14 @@ export interface ResolvedPolicy {
   extraAllowedViews: string[];
   /** Roles with `allow_pii: true`. */
   piiAccessRoles: string[];
+  /** Grant keys that receive pii.transforms columns masked instead of blocked. */
+  piiTransformRoles: string[];
+  /** Grant keys limited to k-thresholded aggregates on aggregates.tables. */
+  aggregateOnlyRoles: string[];
+  /** Scanning of returned data for prompt injection, and boundary markers. */
+  injectionScan: { mode: "off" | "flag" | "redact" | "block"; boundaryMarkers: boolean };
+  /** Minimum group size settings (null when the policy has none). */
+  aggregates: { minGroupSize: number; tables: Record<string, string> } | null;
   /** Roles with `bypass_tenant_requirement: true`. */
   tenantBypassRoles: string[];
   rateLimits: Record<UserRole, RateLimitTierConfig>;
@@ -111,6 +371,8 @@ export interface ResolvedPolicy {
     autoTagPatternSources: string[];
     autoTagPatterns: RegExp[];
     extraSensitiveSubstrings: string[];
+    /** table -> column -> transform kind (lowercase names). */
+    transforms: Record<string, Record<string, PiiTransformKind>>;
   };
   templates: TemplatePolicy[];
   seedTableMetadata: Record<string, TableMetadata>;
@@ -169,6 +431,10 @@ function resolveRole(
     rank: def?.rank ?? base.rank,
     rateLimit: toTier(def?.rate_limit, fallbackRate),
     validationRateLimit: toTier(def?.validation_rate_limit, fallbackValidation),
+    piiTransform: !(def?.allow_pii ?? base.allowPii) && def?.pii_mode === "transform",
+    aggregateOnly: def?.aggregate_only ?? false,
+    canApprove: def?.can_approve ?? false,
+    canBreakGlass: def?.can_break_glass ?? false,
   };
 }
 
@@ -185,6 +451,50 @@ function tiersByRole(
 
 function dedupeLower(items: readonly string[]): string[] {
   return [...new Set(items.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+}
+
+function resolveTransforms(
+  raw: Record<string, PiiTransformKind>
+): Record<string, Record<string, PiiTransformKind>> {
+  const out: Record<string, Record<string, PiiTransformKind>> = {};
+  for (const [key, kind] of Object.entries(raw)) {
+    const [table, column] = key.toLowerCase().split(".");
+    (out[table] ??= {})[column] = kind;
+  }
+  return out;
+}
+
+function resolveApprovals(doc: PolicyFile): ResolvedApprovals {
+  const a = doc.approvals;
+  if (!a && !doc.break_glass?.enabled) return DISABLED_APPROVALS;
+  return {
+    enabled: true,
+    rules: (a?.rules ?? []).map((r) => ({
+      name: r.name,
+      level: r.level,
+      when: {
+        ...(r.when.tables ? { tables: dedupeLower(r.when.tables) } : {}),
+        ...(r.when.agents ? { agents: [...r.when.agents] } : {}),
+        ...(r.when.roles ? { roles: [...r.when.roles] } : {}),
+        ...(r.when.row_limit_above !== undefined ? { rowLimitAbove: r.when.row_limit_above } : {}),
+        ...(r.when.pii !== undefined ? { pii: r.when.pii } : {}),
+        ...(r.when.outside_hours
+          ? {
+              outsideHours: {
+                start: r.when.outside_hours.start,
+                end: r.when.outside_hours.end,
+                timezone: r.when.outside_hours.timezone,
+                days: [...r.when.outside_hours.days],
+              },
+            }
+          : {}),
+      },
+    })),
+    ttlSeconds: a?.ttl_seconds ?? 900,
+    approverClients: [...(a?.approver_clients ?? [])],
+    maxAuthAgeSeconds: a?.max_auth_age_seconds ?? 600,
+    allowNonOauthApprovers: a?.allow_non_oauth_approvers ?? false,
+  };
 }
 
 export function resolvePolicyObject(
@@ -213,8 +523,51 @@ export function resolvePolicyObject(
     if (!isBuiltinRole(name)) roles[name] = resolveRole(name, def);
   }
 
+  const agents: Record<string, ResolvedAgentPolicy> = {};
+  for (const [agentId, a] of Object.entries(doc.agents)) {
+    agents[agentId] = {
+      ...(a.roles ? { roles: [...a.roles] } : {}),
+      ...(a.max_role ? { maxRole: a.max_role } : {}),
+      ...(a.tables ? { tables: dedupeLower(a.tables) } : {}),
+      ...(a.tools ? { tools: [...new Set(a.tools)] } : {}),
+      allowPii: a.allow_pii,
+      piiMode: a.pii_mode,
+      aggregateOnly: a.aggregate_only,
+      canReadAudit: a.can_read_audit,
+      bypassTenantRequirement: a.bypass_tenant_requirement,
+      ...(a.rate_limit ? { rateLimit: toTier(a.rate_limit, DEFAULT_RATE_LIMITS.analyst) } : {}),
+      ...(a.validation_rate_limit
+        ? {
+            validationRateLimit: toTier(
+              a.validation_rate_limit,
+              DEFAULT_VALIDATION_RATE_LIMITS.analyst
+            ),
+          }
+        : {}),
+      allowStandalone: a.allow_standalone,
+      ...(a.standalone_role ? { standaloneRole: a.standalone_role } : {}),
+      pgRoleFor: { ...(a.pg_role_for ?? {}) },
+    };
+  }
+  const hasAgents = Object.keys(agents).length > 0;
+  const agentIdentity: ResolvedAgentIdentity =
+    hasAgents || doc.agent_identity
+      ? {
+          enabled: true,
+          claimOrder: [...(doc.agent_identity?.claim_order ?? ["act", "azp", "client_id"])],
+          // Once agents are declared, an unlisted agent is denied unless the
+          // policy explicitly says to treat it as the user.
+          unknown: doc.agent_identity?.unknown ?? (hasAgents ? "deny" : "as_user"),
+          maxActDepth: doc.agent_identity?.max_act_depth ?? 4,
+          directClients: [...(doc.agent_identity?.direct_clients ?? [])],
+        }
+      : DISABLED_AGENT_IDENTITY;
+
+  const grants = deriveGrants(roles, agents);
+  const grantPolicies = grantPoliciesOf(grants);
+
   const roleAllowedTables: Record<string, readonly string[]> = { unauthenticated: [] };
-  for (const [name, role] of Object.entries(roles)) {
+  for (const [name, role] of Object.entries(grantPolicies)) {
     roleAllowedTables[name] = dedupeLower([...role.tables, ...role.views]);
   }
 
@@ -258,12 +611,37 @@ export function resolvePolicyObject(
       maxOffset: doc.adhoc_sql.max_offset,
     },
     roles,
+    grants,
+    agents,
+    agentIdentity,
+    approvals: resolveApprovals(doc),
+    breakGlass: doc.break_glass
+      ? {
+          enabled: doc.break_glass.enabled,
+          maxTtlSeconds: doc.break_glass.max_ttl_seconds,
+          minReasonLength: doc.break_glass.min_reason_length,
+        }
+      : DISABLED_BREAK_GLASS,
     roleAllowedTables,
     extraAllowedViews,
-    piiAccessRoles: rolesWhere(roles, (r) => r.allowPii),
-    tenantBypassRoles: rolesWhere(roles, (r) => r.bypassTenantRequirement),
-    rateLimits: tiersByRole(roles, (role) => role.rateLimit),
-    validationRateLimits: tiersByRole(roles, (role) => role.validationRateLimit),
+    piiAccessRoles: rolesWhere(grantPolicies, (r) => r.allowPii),
+    piiTransformRoles: rolesWhere(grantPolicies, (r) => r.piiTransform),
+    aggregateOnlyRoles: doc.aggregates ? rolesWhere(grantPolicies, (r) => r.aggregateOnly) : [],
+    injectionScan: {
+      mode: doc.injection_scan?.mode ?? "flag",
+      boundaryMarkers: doc.injection_scan?.boundary_markers ?? true,
+    },
+    aggregates: doc.aggregates
+      ? {
+          minGroupSize: doc.aggregates.min_group_size,
+          tables: Object.fromEntries(
+            Object.entries(doc.aggregates.tables).map(([t, v]) => [t.toLowerCase(), v.entity_key.toLowerCase()])
+          ),
+        }
+      : null,
+    tenantBypassRoles: rolesWhere(grantPolicies, (r) => r.bypassTenantRequirement),
+    rateLimits: tiersByRole(grantPolicies, (role) => role.rateLimit),
+    validationRateLimits: tiersByRole(grantPolicies, (role) => role.validationRateLimit),
     rateLimiting: {
       store: doc.rate_limiting.store,
       keyPrefix: doc.rate_limiting.key_prefix,
@@ -274,6 +652,7 @@ export function resolvePolicyObject(
       autoTagPatternSources: [...doc.pii.auto_tag_patterns],
       autoTagPatterns,
       extraSensitiveSubstrings: [...doc.pii.extra_sensitive_substrings],
+      transforms: resolveTransforms(doc.pii.transforms),
     },
     templates: doc.templates,
     seedTableMetadata: {},
@@ -361,6 +740,11 @@ export function buildDefaultDemoPolicy(
       maxOffset: SQL_LIMITS.maxOffset,
     },
     roles: demoRoles,
+    grants: deriveGrants(demoRoles),
+    agents: {},
+    agentIdentity: DISABLED_AGENT_IDENTITY,
+    approvals: DISABLED_APPROVALS,
+    breakGlass: DISABLED_BREAK_GLASS,
     roleAllowedTables: {
       unauthenticated: [],
       public_viewer: [...roleTableMap.public_viewer],
@@ -369,6 +753,10 @@ export function buildDefaultDemoPolicy(
     },
     extraAllowedViews: [],
     piiAccessRoles: rolesWhere(demoRoles, (r) => r.allowPii),
+    piiTransformRoles: [],
+    aggregateOnlyRoles: [],
+    aggregates: null,
+    injectionScan: { mode: "flag", boundaryMarkers: true },
     tenantBypassRoles: [],
     rateLimits: tiersByRole(demoRoles, (r) => r.rateLimit),
     validationRateLimits: tiersByRole(demoRoles, (r) => r.validationRateLimit),
@@ -378,6 +766,7 @@ export function buildDefaultDemoPolicy(
       autoTagPatternSources: [],
       autoTagPatterns: [],
       extraSensitiveSubstrings: [],
+      transforms: {},
     },
     templates: [],
     seedTableMetadata: { ...seedMeta },

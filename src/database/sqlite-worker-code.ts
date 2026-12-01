@@ -28,6 +28,7 @@ const {
   roleAllowedTables,
   extraAllowedViews,
   piiAccessRoles,
+  piiTransformRoles,
   maxPageCount,
   maxAuthorizerOps,
   maxRows,
@@ -46,6 +47,8 @@ const AUTO_TAG_REGEXES = (piiAutoTagPatterns || []).map((pat) => new RegExp(pat,
 const EXTRA_VIEWS = (extraAllowedViews || []).map((v) => v.toLowerCase());
 // Roles granted PII access by policy (allow_pii). Never inferred from the role name.
 const PII_ACCESS_ROLES = new Set(Array.isArray(piiAccessRoles) ? piiAccessRoles : ["admin"]);
+// Grants whose PII columns listed in pii.transforms may be read for masking, per statement.
+const PII_TRANSFORM_ROLES = new Set(Array.isArray(piiTransformRoles) ? piiTransformRoles : []);
 
 const openReadOnly = Boolean(sqliteDbPath && !extraSeedSql);
 const db = sqliteDbPath
@@ -203,9 +206,17 @@ function isPiiColumnForTable(tableName, columnName) {
 let activePolicy = {
   role: "unauthenticated",
   allowedTables: new Set(),
+  transformAllow: new Set(),
   opCount: 0,
   deniedReason: null,
 };
+
+function isTransformAllowed(table, column) {
+  return (
+    PII_TRANSFORM_ROLES.has(activePolicy.role) &&
+    activePolicy.transformAllow.has(table + "." + column)
+  );
+}
 
 const PERMITTED_ACTION_CODES = new Set([
   constants.SQLITE_SELECT,
@@ -250,7 +261,11 @@ db.setAuthorizer((actionCode, arg1, arg2, dbName, _triggerOrView) => {
       return constants.SQLITE_DENY;
     }
 
-    if (!PII_ACCESS_ROLES.has(activePolicy.role) && isPiiColumnForTable(tableName, columnName)) {
+    if (
+      !PII_ACCESS_ROLES.has(activePolicy.role) &&
+      isPiiColumnForTable(tableName, columnName) &&
+      !isTransformAllowed(tableName, columnName)
+    ) {
       activePolicy.deniedReason = \`SQLite authorizer denied PII column '\${tableName}.\${columnName}' for role '\${activePolicy.role}'\`;
       return constants.SQLITE_DENY;
     }
@@ -275,10 +290,11 @@ function buildAllowedTableSet(role) {
   return new Set(base.map((t) => t.toLowerCase()));
 }
 
-function runQuery(sql, role, rowCap, params) {
+function runQuery(sql, role, rowCap, params, transformAllow) {
   activePolicy = {
     role,
     allowedTables: buildAllowedTableSet(role),
+    transformAllow: new Set(Array.isArray(transformAllow) ? transformAllow.map((s) => String(s).toLowerCase()) : []),
     opCount: 0,
     deniedReason: null,
   };
@@ -294,7 +310,11 @@ function runQuery(sql, role, rowCap, params) {
       for (const c of colMeta) {
         const originTbl = c.table ? String(c.table).toLowerCase() : "";
         const originCol = c.column ? String(c.column).toLowerCase() : "";
-        if (originCol && isPiiColumnForTable(originTbl, originCol)) {
+        if (
+          originCol &&
+          isPiiColumnForTable(originTbl, originCol) &&
+          !isTransformAllowed(originTbl, originCol)
+        ) {
           throw new Error(
             \`Origin column '\${originTbl || "?"}.\${originCol}' is restricted PII for role '\${role}'\`
           );
@@ -398,7 +418,7 @@ parentPort.on("message", (msg) => {
   }
 
   if (msg.type === "query") {
-    const res = runQuery(msg.sql, msg.role, msg.rowCap, msg.params);
+    const res = runQuery(msg.sql, msg.role, msg.rowCap, msg.params, msg.transformAllow);
     parentPort.postMessage({
       id: msg.id,
       ...res,

@@ -1,4 +1,5 @@
 import { AuditStatus, SqliteWorkerPoolStats, UserRole } from "../types.js";
+import { baseRoleOf } from "../security/identity.js";
 
 const VALIDATION_BUCKETS_MS = [0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100];
 const EXECUTION_BUCKETS_MS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
@@ -100,7 +101,7 @@ export class MetricsRegistry {
     role: UserRole,
     status: string
   ): void {
-    const key = formatLabels({ method, tool, role, status });
+    const key = formatLabels({ method, tool, role: baseRoleOf(role), status });
     this.requestCounters.set(key, (this.requestCounters.get(key) ?? 0) + 1);
   }
 
@@ -109,13 +110,13 @@ export class MetricsRegistry {
     role: UserRole,
     status: AuditStatus | string
   ): void {
-    const key = formatLabels({ layer, role, status });
+    const key = formatLabels({ layer, role: baseRoleOf(role), status });
     this.blockCounters.set(key, (this.blockCounters.get(key) ?? 0) + 1);
   }
 
   public addRowsReturned(role: UserRole, tool: string, rowCount: number): void {
     const count = Math.max(0, Math.trunc(rowCount));
-    const key = formatLabels({ role, tool });
+    const key = formatLabels({ role: baseRoleOf(role), tool });
     this.rowsReturnedCounters.set(
       key,
       (this.rowsReturnedCounters.get(key) ?? 0) + count

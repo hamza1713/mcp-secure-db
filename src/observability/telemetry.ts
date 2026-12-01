@@ -18,6 +18,7 @@ import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
 import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
 import type { AuditLogEntry } from "../types.js";
 import { redactSensitiveLiterals } from "../database/audit.js";
+import { baseRoleOf } from "../security/identity.js";
 import type { MetricsRegistry } from "./metrics.js";
 
 /**
@@ -40,6 +41,8 @@ export interface ToolSpanStart {
   tool: string;
   role: string;
   principal: string;
+  /** Verified agent acting for the principal (never a metric label). */
+  agentId?: string;
   sessionId?: string;
   /** W3C traceparent from the caller (params._meta.traceparent), if any. */
   traceparent?: string;
@@ -190,10 +193,11 @@ export async function initTelemetry(options: TelemetryOptions): Promise<Telemetr
         [SEMCONV.GEN_AI_TOOL_NAME]: start.tool,
         [SEMCONV.GEN_AI_OPERATION_NAME]: "execute_tool",
         [SEMCONV.DB_SYSTEM_NAME]: start.dbSystem,
-        "mcp_secure_db.role": start.role,
+        "mcp_secure_db.role": baseRoleOf(start.role),
         "mcp_secure_db.principal_hash": hashPrincipal(start.principal, secret),
       };
       if (start.sessionId) attributes[SEMCONV.MCP_SESSION_ID] = start.sessionId;
+      if (start.agentId) attributes["mcp_secure_db.agent_id"] = start.agentId;
       if (includeSql && start.queryText) {
         attributes[SEMCONV.DB_QUERY_TEXT] = redactSensitiveLiterals(start.queryText).slice(0, 4096);
       }

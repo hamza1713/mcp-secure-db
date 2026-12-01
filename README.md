@@ -422,6 +422,20 @@ Any key under `roles` other than `public_viewer`, `analyst` and `admin` declares
 - OAuth tokens can grant a custom role through the scope `db:role:<name>`. When one identity maps to several roles, the highest `rank` wins.
 - On PostgreSQL, a custom role must set `pg_role`. At startup the gateway checks that its database user can assume every granted role's `pg_role` and refuses to start otherwise [E:CLAIM-070].
 
+### 6.3 Agents acting for users
+
+An AI agent usually calls the gateway *for* a signed-in person, with a token it got through OAuth token exchange (RFC 8693). The policy's `agents` section declares each agent by its OAuth client id (see `examples/policies/agents.policy.yaml`) [E:CLAIM-081]:
+
+- **Who is acting** comes only from verified token claims: the outermost actor in a nested `act` chain, then `azp`, then `client_id`. The whole chain is recorded, and chains deeper than `agent_identity.max_act_depth` are refused [E:CLAIM-082].
+- **What the agent may do** is the intersection of the user's role and the agent's entry: tables, tools, PII, audit access, tenant bypass and rate tiers. An agent can only narrow what its user may do [E:CLAIM-081].
+- **Unknown agents are denied** once `agents` is non-empty, unless `agent_identity.unknown: as_user` is set. Clients listed in `agent_identity.direct_clients` (the user's own apps) act as the user [E:CLAIM-082].
+- **Tokens with no person behind them** (client credentials) are refused unless the agent sets `allow_standalone` and a `standalone_role` [E:CLAIM-082].
+- **Two budgets** apply to every agent call: the user's own, so adding agents does not add quota, and one per (user, agent) [E:CLAIM-083].
+- **Records** keep the person and the agent apart: audit entries and traces carry the base role plus `agentId` and `actChain`. Model and client names reported by the client are sanitized and recorded, but never used to decide anything and never used as metric labels [E:CLAIM-084].
+- **On PostgreSQL** the session uses the user's `pg_role` unless the agent's `max_role` sits inside the user's role or `pg_role_for` names a role. In the other cases the validator enforces the agent's narrower table list, not the database [E:CLAIM-081].
+
+The Keycloak test realm includes a token-exchange setup; see [docs/OAUTH_IDP_SETUP.md](docs/OAUTH_IDP_SETUP.md).
+
 > **Insecure Demo Flag Warning:** Setting `MCP_SECURE_DB_INSECURE_DEMO=true` allows requests *without* credentials to fall back to `public_viewer` for local inspector demos [E:CLAIM-017]. This weakens default-deny metadata protection and must **never** be enabled in shared or untrusted environments. Invalid tokens still fail closed even when this flag is set [E:CLAIM-017].
 
 ---
@@ -541,6 +555,45 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 - **Rotation keeps history:** when the active file reaches its size limit it is renamed to `audit.jsonl.seg-<last seq>` and a new file starts with a `ROTATION_ANCHOR` entry linked to the previous segment. The newest `MCP_SECURE_DB_AUDIT_MAX_FILES` rotated segments are kept (0 keeps all), and `--verify-audit --include-rotated` checks every retained segment and the links between them [E:CLAIM-068].
 
 ---
+
+
+### 8.6 Human approval and break-glass
+
+The policy's `approvals.rules` can hold a query until a person approves it (see `examples/policies/phase2-controls.policy.yaml`) [E:CLAIM-086]:
+
+- A rule matches on tables read, the acting agent (`"*"` = any agent), the user's role, a row limit, PII read, or a weekly time window in a named time zone. When several rules match, the strictest level applies.
+- Levels: `confirm` (the caller's own client confirms; weak, because an agent can confirm for itself), `user_step_up` (the user approves from their own app after a fresh sign-in), and `second_person` (someone else with `can_approve` approves; self-approval is refused).
+- A held query returns `ApprovalRequired` with an `approval_id`. The caller repeats the same call with `approval_id` once it is approved. Each approval is bound to the exact tool, SQL, parameters, user, agent, tenant and grant, expires after `ttl_seconds`, and runs one query.
+- `approve_query`, `deny_query` and `break_glass` refuse agents and delegated tokens; with OAuth they also require a client in `approver_clients` and a sign-in (`auth_time`) within `max_auth_age_seconds` [E:CLAIM-087].
+- Break-glass (`can_break_glass`) skips approval rules for the person's own direct queries for a limited time. It needs a reason, allows one active session per person, grants no extra access, audits every query it covers, and posts to `MCP_SECURE_DB_ALERT_WEBHOOK_URL` when set [E:CLAIM-088].
+- Approvals are kept in Redis when rate limits use Redis, so every replica sees them; otherwise in memory.
+
+### 8.7 Masking PII instead of blocking it
+
+A role or agent with `pii_mode: transform` gets the columns listed under `pii.transforms` masked instead of refused [E:CLAIM-090]:
+
+- `email` keeps the first character and the domain, `last4` keeps the last four characters, `redact` replaces the value, and `tokenize` returns a stable keyed token per tenant (HMAC-SHA256 with a per-tenant key derived from `MCP_SECURE_DB_TOKENIZE_KEY`; the server will not start without the key when `tokenize` is used).
+- A masked column may appear only as a plain column in the outer SELECT list. Filtering, joining, grouping or sorting on it (also through its alias or position), functions over it, subqueries, CTEs, UNION, DISTINCT and OFFSET are refused. Rows are shuffled when the query has no ORDER BY.
+- An agent gets masking only when both its entry and the user's role allow it.
+- On PostgreSQL, the session role must have SELECT on the masked columns; the database then no longer blocks those columns itself, and the validator is the control.
+
+### 8.8 Minimum group size for aggregates
+
+With an `aggregates` section, a role or agent with `aggregate_only: true` may read the listed tables only through aggregate queries [E:CLAIM-091]:
+
+- Each returned group must cover at least `min_group_size` distinct entities (the table's `entity_key`); smaller groups are withheld and counted in `suppressedGroups`.
+- The gateway adds a hidden `COUNT(DISTINCT entity_key)` to the query. On PostgreSQL the insertion is checked by parsing the rewritten query again and comparing it with the original.
+- Row-level output, window functions, value-collecting aggregates (such as `group_concat`), protected tables inside CTEs or subqueries, and joins of two protected tables are refused. Templates that read a protected table are not available to aggregate-only callers.
+- Not covered yet: comparing two queries that differ by one entity (differencing), MIN/MAX revealing one member's value, and repeated queries. Noise (differential privacy) is a later phase.
+
+### 8.9 Prompt-injection scanning and data boundaries
+
+Every SQL result is scanned for text aimed at the AI reading it [E:CLAIM-092]:
+
+- Detectors look for instructions to ignore earlier rules, announced new instructions, chat-role markup, persona switches, attempts to steer the gateway's own tools, markdown links that send data out, and invisible or direction-changing characters. Column names are scanned too.
+- `injection_scan.mode`: `flag` (default; the result carries an `injectionScan` note), `redact` (flagged cells are replaced), `block` (the result is withheld), or `off`. Findings are audited and counted in `mcp_secure_db_injection_findings_total`.
+- Rows are enclosed between per-response random markers (`dataBoundaryBegin` / `dataBoundaryEnd`), so a client prompt can tell the model that nothing between them is an instruction.
+- The scanner is a heuristic. On the eval's 12 attack samples it detects 8 and misses polite requests, a non-English instruction and a forged marker; it also flags 1 of 3 harmless samples [E:CLAIM-093]. In a live run against one Gemini model, no attack succeeded with or without the scanner, so that run shows no measurable effect either way; the eval (`scripts/eval-injection/run.ts`) also runs against Claude when `ANTHROPIC_API_KEY` is set [E:CLAIM-094].
 
 ## 9. Quickstart
 
@@ -806,7 +859,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 373 automated tests across 28 test files [E:CLAIM-048]:
+The test suite includes 547 automated tests across 35 test files [E:CLAIM-048]:
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].
