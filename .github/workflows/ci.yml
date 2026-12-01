@@ -44,6 +44,16 @@ jobs:
       - name: Build MCP server bundle
         run: pnpm run build
 
+      - name: Smoke-test the npm package (pack, install into an empty project, run the CLI)
+        run: |
+          PACK_DIR="$(mktemp -d)"
+          pnpm pack --pack-destination "$PACK_DIR"
+          cd "$(mktemp -d)"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$PACK_DIR"/mcp-secure-db-*.tgz
+          npx --no-install mcp-secure-db --version
+          npx --no-install mcp-secure-db --validate-policy --config node_modules/mcp-secure-db/examples/policies/custom-roles.policy.yaml
+
   postgres-integration:
     runs-on: ubuntu-latest
     services:

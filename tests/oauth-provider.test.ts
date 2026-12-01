@@ -158,9 +158,14 @@ describe("OAuth / OIDC JWT provider", () => {
       expect(() => readOAuthConfigFromEnv({ ...base, MCP_SECURE_DB_OAUTH_ALGORITHMS: "none" })).toThrow(
         /asymmetric/
       );
+      // Malformed or reserved role names are rejected when the config is read;
+      // well-formed names are checked against the policy when the server starts.
       expect(() =>
-        readOAuthConfigFromEnv({ ...base, MCP_SECURE_DB_OAUTH_ROLE_MAP: '{"x":"superuser"}' })
-      ).toThrow(/must be one of/);
+        readOAuthConfigFromEnv({ ...base, MCP_SECURE_DB_OAUTH_ROLE_MAP: '{"x":"Super User!"}' })
+      ).toThrow(/must be a role name/);
+      expect(() =>
+        readOAuthConfigFromEnv({ ...base, MCP_SECURE_DB_OAUTH_ROLE_MAP: '{"x":"unauthenticated"}' })
+      ).toThrow(/must be a role name/);
     });
   });
 

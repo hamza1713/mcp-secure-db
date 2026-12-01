@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { ColumnMetadata, TableMetadata, UserRole } from "../types.js";
-import type { AuthenticatedRole } from "../security/rbac.js";
+import { BuiltinRole, ColumnMetadata, TableMetadata, UserRole } from "../types.js";
 import {
   COMPANY_ROLE_ALLOWED_TABLES,
   DEFAULT_ROLE_ALLOWED_TABLES,
@@ -15,9 +14,11 @@ import {
 } from "../database/seed.js";
 import {
   DEFAULT_RATE_LIMITS,
+  DEFAULT_VALIDATION_RATE_LIMITS,
   RateLimitTierConfig,
 } from "../security/rate-limiter.js";
 import {
+  BUILTIN_ROLE_NAMES,
   PolicyFile,
   PolicyFileSchema,
   TemplatePolicy,
@@ -51,7 +52,12 @@ export interface ResolvedRolePolicy {
   allowPii: boolean;
   /** Explicit opt-out of tenant_isolation.require_tenant_id (never implied by role name). */
   bypassTenantRequirement: boolean;
+  /** May read the security audit log tool and /metrics. */
+  canReadAudit: boolean;
+  /** Precedence when one identity maps to several roles (highest wins). */
+  rank: number;
   rateLimit: RateLimitTierConfig;
+  validationRateLimit: RateLimitTierConfig;
 }
 
 export interface ResolvedPolicy {
@@ -75,12 +81,13 @@ export interface ResolvedPolicy {
   };
   adhocSql: {
     enabled: boolean;
-    allowedRoles: AuthenticatedRole[];
+    allowedRoles: string[];
     defaultLimit: number;
     maxRows: number;
     maxOffset: number;
   };
-  roles: Record<AuthenticatedRole, ResolvedRolePolicy>;
+  /** Every authenticated role: the built-ins plus custom roles from the policy. */
+  roles: Record<string, ResolvedRolePolicy>;
   roleAllowedTables: Record<UserRole, readonly string[]>;
   /**
    * Every configured view name. Used only to recognise views (catalog membership,
@@ -92,6 +99,8 @@ export interface ResolvedPolicy {
   /** Roles with `bypass_tenant_requirement: true`. */
   tenantBypassRoles: string[];
   rateLimits: Record<UserRole, RateLimitTierConfig>;
+  /** Budgets for verify_query_safety dry runs, per role. */
+  validationRateLimits: Record<UserRole, RateLimitTierConfig>;
   pii: {
     explicitColumnsByTable: Record<string, Set<string>>;
     autoTagPatternSources: string[];
@@ -102,11 +111,72 @@ export interface ResolvedPolicy {
   seedTableMetadata: Record<string, TableMetadata>;
 }
 
-const DEFAULT_PG_ROLE_MAP: Record<AuthenticatedRole, string> = {
+const DEFAULT_PG_ROLE_MAP: Record<BuiltinRole, string> = {
   public_viewer: "mcp_viewer",
   analyst: "mcp_analyst",
   admin: "mcp_admin",
 };
+
+/** Defaults for the built-in roles; custom roles start from CUSTOM_ROLE_DEFAULTS. */
+const BUILTIN_ROLE_DEFAULTS: Record<
+  BuiltinRole,
+  { allowPii: boolean; canReadAudit: boolean; rank: number }
+> = {
+  public_viewer: { allowPii: false, canReadAudit: false, rank: 10 },
+  analyst: { allowPii: false, canReadAudit: false, rank: 20 },
+  admin: { allowPii: true, canReadAudit: true, rank: 30 },
+};
+const CUSTOM_ROLE_DEFAULTS = { allowPii: false, canReadAudit: false, rank: 15 };
+
+function isBuiltinRole(name: string): name is BuiltinRole {
+  return (BUILTIN_ROLE_NAMES as readonly string[]).includes(name);
+}
+
+function toTier(
+  cfg: { max_queries_per_minute: number; max_rows_per_hour: number } | undefined,
+  fallback: RateLimitTierConfig
+): RateLimitTierConfig {
+  return cfg
+    ? { maxQueriesPerMinute: cfg.max_queries_per_minute, maxRowsPerHour: cfg.max_rows_per_hour }
+    : { ...fallback };
+}
+
+/** Resolves one role from its policy entry, filling built-in or custom defaults. */
+function resolveRole(
+  name: string,
+  def: PolicyFile["roles"][string] | undefined
+): ResolvedRolePolicy {
+  const builtin = isBuiltinRole(name);
+  const base = builtin ? BUILTIN_ROLE_DEFAULTS[name] : CUSTOM_ROLE_DEFAULTS;
+  const fallbackRate = builtin ? DEFAULT_RATE_LIMITS[name] : DEFAULT_RATE_LIMITS.analyst;
+  const fallbackValidation = builtin
+    ? DEFAULT_VALIDATION_RATE_LIMITS[name]
+    : DEFAULT_VALIDATION_RATE_LIMITS.analyst;
+  return {
+    tables: dedupeLower(def?.tables ?? []),
+    views: dedupeLower(def?.views ?? []),
+    // Custom roles on postgres must declare pg_role (enforced by the schema);
+    // on SQLite the value is unused.
+    pgRole: def?.pg_role ?? (builtin ? DEFAULT_PG_ROLE_MAP[name] : ""),
+    allowPii: def?.allow_pii ?? base.allowPii,
+    bypassTenantRequirement: def?.bypass_tenant_requirement ?? false,
+    canReadAudit: def?.can_read_audit ?? base.canReadAudit,
+    rank: def?.rank ?? base.rank,
+    rateLimit: toTier(def?.rate_limit, fallbackRate),
+    validationRateLimit: toTier(def?.validation_rate_limit, fallbackValidation),
+  };
+}
+
+function tiersByRole(
+  roles: Record<string, ResolvedRolePolicy>,
+  pick: (r: ResolvedRolePolicy) => RateLimitTierConfig
+): Record<UserRole, RateLimitTierConfig> {
+  const out: Record<string, RateLimitTierConfig> = {
+    unauthenticated: { ...DEFAULT_RATE_LIMITS.unauthenticated },
+  };
+  for (const [name, role] of Object.entries(roles)) out[name] = pick(role);
+  return out as Record<UserRole, RateLimitTierConfig>;
+}
 
 function dedupeLower(items: readonly string[]): string[] {
   return [...new Set(items.map((s) => s.trim().toLowerCase()).filter(Boolean))];
@@ -130,67 +200,22 @@ export function resolvePolicyObject(
     ? path.resolve(baseDir, doc.engine.sqlite_path)
     : null;
 
-  const roles: Record<AuthenticatedRole, ResolvedRolePolicy> = {
-    public_viewer: {
-      tables: dedupeLower(doc.roles.public_viewer.tables),
-      views: dedupeLower(doc.roles.public_viewer.views),
-      pgRole: doc.roles.public_viewer.pg_role ?? DEFAULT_PG_ROLE_MAP.public_viewer,
-      allowPii: doc.roles.public_viewer.allow_pii ?? false,
-      bypassTenantRequirement: doc.roles.public_viewer.bypass_tenant_requirement ?? false,
-      rateLimit: doc.roles.public_viewer.rate_limit
-        ? {
-            maxQueriesPerMinute:
-              doc.roles.public_viewer.rate_limit.max_queries_per_minute,
-            maxRowsPerHour:
-              doc.roles.public_viewer.rate_limit.max_rows_per_hour,
-          }
-        : { ...DEFAULT_RATE_LIMITS.public_viewer },
-    },
-    analyst: {
-      tables: dedupeLower(doc.roles.analyst.tables),
-      views: dedupeLower(doc.roles.analyst.views),
-      pgRole: doc.roles.analyst.pg_role ?? DEFAULT_PG_ROLE_MAP.analyst,
-      allowPii: doc.roles.analyst.allow_pii ?? false,
-      bypassTenantRequirement: doc.roles.analyst.bypass_tenant_requirement ?? false,
-      rateLimit: doc.roles.analyst.rate_limit
-        ? {
-            maxQueriesPerMinute:
-              doc.roles.analyst.rate_limit.max_queries_per_minute,
-            maxRowsPerHour: doc.roles.analyst.rate_limit.max_rows_per_hour,
-          }
-        : { ...DEFAULT_RATE_LIMITS.analyst },
-    },
-    admin: {
-      tables: dedupeLower(doc.roles.admin.tables),
-      views: dedupeLower(doc.roles.admin.views),
-      pgRole: doc.roles.admin.pg_role ?? DEFAULT_PG_ROLE_MAP.admin,
-      allowPii: doc.roles.admin.allow_pii ?? true,
-      bypassTenantRequirement: doc.roles.admin.bypass_tenant_requirement ?? false,
-      rateLimit: doc.roles.admin.rate_limit
-        ? {
-            maxQueriesPerMinute:
-              doc.roles.admin.rate_limit.max_queries_per_minute,
-            maxRowsPerHour: doc.roles.admin.rate_limit.max_rows_per_hour,
-          }
-        : { ...DEFAULT_RATE_LIMITS.admin },
-    },
-  };
+  const roles: Record<string, ResolvedRolePolicy> = {};
+  for (const name of BUILTIN_ROLE_NAMES) {
+    roles[name] = resolveRole(name, doc.roles[name]);
+  }
+  for (const [name, def] of Object.entries(doc.roles)) {
+    if (!isBuiltinRole(name)) roles[name] = resolveRole(name, def);
+  }
 
-  const roleAllowedTables: Record<UserRole, readonly string[]> = {
-    unauthenticated: [],
-    public_viewer: dedupeLower([
-      ...roles.public_viewer.tables,
-      ...roles.public_viewer.views,
-    ]),
-    analyst: dedupeLower([...roles.analyst.tables, ...roles.analyst.views]),
-    admin: dedupeLower([...roles.admin.tables, ...roles.admin.views]),
-  };
+  const roleAllowedTables: Record<string, readonly string[]> = { unauthenticated: [] };
+  for (const [name, role] of Object.entries(roles)) {
+    roleAllowedTables[name] = dedupeLower([...role.tables, ...role.views]);
+  }
 
-  const extraAllowedViews = dedupeLower([
-    ...roles.public_viewer.views,
-    ...roles.analyst.views,
-    ...roles.admin.views,
-  ]);
+  const extraAllowedViews = dedupeLower(
+    Object.values(roles).flatMap((role) => role.views)
+  );
 
   const explicitColumnsByTable: Record<string, Set<string>> = {};
   for (const [tbl, cols] of Object.entries(doc.pii.columns)) {
@@ -232,12 +257,8 @@ export function resolvePolicyObject(
     extraAllowedViews,
     piiAccessRoles: rolesWhere(roles, (r) => r.allowPii),
     tenantBypassRoles: rolesWhere(roles, (r) => r.bypassTenantRequirement),
-    rateLimits: {
-      unauthenticated: { ...DEFAULT_RATE_LIMITS.unauthenticated },
-      public_viewer: roles.public_viewer.rateLimit,
-      analyst: roles.analyst.rateLimit,
-      admin: roles.admin.rateLimit,
-    },
+    rateLimits: tiersByRole(roles, (role) => role.rateLimit),
+    validationRateLimits: tiersByRole(roles, (role) => role.validationRateLimit),
     pii: {
       explicitColumnsByTable,
       autoTagPatternSources: [...doc.pii.auto_tag_patterns],
@@ -300,6 +321,11 @@ export function buildDefaultDemoPolicy(
     }
   }
 
+  const demoRoles: Record<string, ResolvedRolePolicy> = {};
+  for (const name of BUILTIN_ROLE_NAMES) {
+    demoRoles[name] = resolveRole(name, { tables: [...roleTableMap[name]], views: [] });
+  }
+
   return {
     mode: "default_demo",
     engine: {
@@ -324,32 +350,7 @@ export function buildDefaultDemoPolicy(
       maxRows: SQL_LIMITS.maxRows,
       maxOffset: SQL_LIMITS.maxOffset,
     },
-    roles: {
-      public_viewer: {
-        tables: [...roleTableMap.public_viewer],
-        views: [],
-        pgRole: DEFAULT_PG_ROLE_MAP.public_viewer,
-        allowPii: false,
-        bypassTenantRequirement: false,
-        rateLimit: { ...DEFAULT_RATE_LIMITS.public_viewer },
-      },
-      analyst: {
-        tables: [...roleTableMap.analyst],
-        views: [],
-        pgRole: DEFAULT_PG_ROLE_MAP.analyst,
-        allowPii: false,
-        bypassTenantRequirement: false,
-        rateLimit: { ...DEFAULT_RATE_LIMITS.analyst },
-      },
-      admin: {
-        tables: [...roleTableMap.admin],
-        views: [],
-        pgRole: DEFAULT_PG_ROLE_MAP.admin,
-        allowPii: true,
-        bypassTenantRequirement: false,
-        rateLimit: { ...DEFAULT_RATE_LIMITS.admin },
-      },
-    },
+    roles: demoRoles,
     roleAllowedTables: {
       unauthenticated: [],
       public_viewer: [...roleTableMap.public_viewer],
@@ -357,14 +358,10 @@ export function buildDefaultDemoPolicy(
       admin: [...roleTableMap.admin],
     },
     extraAllowedViews: [],
-    piiAccessRoles: ["admin"],
+    piiAccessRoles: rolesWhere(demoRoles, (r) => r.allowPii),
     tenantBypassRoles: [],
-    rateLimits: {
-      unauthenticated: { ...DEFAULT_RATE_LIMITS.unauthenticated },
-      public_viewer: { ...DEFAULT_RATE_LIMITS.public_viewer },
-      analyst: { ...DEFAULT_RATE_LIMITS.analyst },
-      admin: { ...DEFAULT_RATE_LIMITS.admin },
-    },
+    rateLimits: tiersByRole(demoRoles, (r) => r.rateLimit),
+    validationRateLimits: tiersByRole(demoRoles, (r) => r.validationRateLimit),
     pii: {
       explicitColumnsByTable,
       autoTagPatternSources: [],

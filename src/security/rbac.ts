@@ -58,7 +58,19 @@ export const ROLE_PROMPTS: Record<UserRole, string[]> = {
   admin: ["executive_analytics", "red_team_security_audit"],
 };
 
-const DEFAULT_ROLE_SCOPES: Record<AuthenticatedRole, string[]> = {
+/** Built-in role precedence when one identity maps to several roles. */
+export const DEFAULT_ROLE_RANKS: Record<string, number> = {
+  public_viewer: 10,
+  analyst: 20,
+  admin: 30,
+};
+
+/** Scope prefix that names a role directly (used for custom roles). */
+export const ROLE_SCOPE_PREFIX = "db:role:";
+
+const API_KEY_ROLE_REGEX = /^[a-z][a-z0-9_]{1,31}$/;
+
+const DEFAULT_ROLE_SCOPES: Record<string, string[]> = {
   public_viewer: ["db:read:metadata"],
   analyst: ["db:read:metadata", "db:execute:analytics"],
   admin: [
@@ -97,8 +109,24 @@ function sha256Buffer(value: string): Buffer {
   return crypto.createHash("sha256").update(value, "utf8").digest();
 }
 
-function isValidAuthenticatedRole(role: unknown): role is AuthenticatedRole {
-  return role === "public_viewer" || role === "analyst" || role === "admin";
+/** Default scopes recorded for a role (built-in scope ladder, or db:role:<name>). */
+export function defaultScopesForRole(role: string): string[] {
+  return Object.hasOwn(DEFAULT_ROLE_SCOPES, role)
+    ? [...DEFAULT_ROLE_SCOPES[role]]
+    : [`${ROLE_SCOPE_PREFIX}${role}`];
+}
+
+/**
+ * Syntactic check only: whether the active policy defines the role is decided
+ * at resolution time, so a key for an undeclared role fails closed.
+ */
+function isWellFormedRoleName(role: unknown): role is AuthenticatedRole {
+  return (
+    typeof role === "string" &&
+    role !== "unauthenticated" &&
+    role !== "system" &&
+    API_KEY_ROLE_REGEX.test(role)
+  );
 }
 
 interface EnvApiKeyEntry {
@@ -136,7 +164,7 @@ function getEnvApiKeyEntries(): EnvApiKeyEntry[] {
       const tokenSha256 = (item as Record<string, unknown>).tokenSha256;
       const scopesRaw = (item as Record<string, unknown>).scopes;
 
-      if (!isValidAuthenticatedRole(role) || typeof principal !== "string" || !principal.trim()) {
+      if (!isWellFormedRoleName(role) || typeof principal !== "string" || !principal.trim()) {
         continue;
       }
 
@@ -150,7 +178,7 @@ function getEnvApiKeyEntries(): EnvApiKeyEntry[] {
 
       const scopes = Array.isArray(scopesRaw)
         ? scopesRaw.filter((s): s is string => typeof s === "string")
-        : [...DEFAULT_ROLE_SCOPES[role]];
+        : defaultScopesForRole(role);
       const tenantId = validateTenantId(
         (item as Record<string, unknown>).tenantId ??
           (item as Record<string, unknown>).tenant_id
@@ -228,26 +256,55 @@ export function isArgTokenEnabled(): boolean {
 }
 
 export interface RBACManagerOptions {
-  roleTools?: Record<UserRole, string[]>;
+  /** Tools per role. Its keys define the set of known roles. */
+  roleTools?: Record<string, string[]>;
+  roleResources?: Record<string, string[]>;
+  rolePrompts?: Record<string, string[]>;
+  /** Precedence when one identity maps to several roles (highest wins). */
+  roleRanks?: Record<string, number>;
+}
+
+function copyRoleMap(map: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = Object.create(null);
+  for (const [role, items] of Object.entries(map)) out[role] = [...items];
+  if (!out.unauthenticated) out.unauthenticated = ["whoami"];
+  return out;
 }
 
 export class RBACManager {
-  private readonly roleTools: Record<UserRole, string[]>;
+  private readonly roleTools: Record<string, string[]>;
+  private readonly roleResources: Record<string, string[]>;
+  private readonly rolePrompts: Record<string, string[]>;
+  private readonly roleRanks: Record<string, number>;
 
   constructor(options: RBACManagerOptions = {}) {
-    this.roleTools = options.roleTools
-      ? {
-          unauthenticated: [...options.roleTools.unauthenticated],
-          public_viewer: [...options.roleTools.public_viewer],
-          analyst: [...options.roleTools.analyst],
-          admin: [...options.roleTools.admin],
-        }
-      : {
-          unauthenticated: [...ROLE_TOOLS.unauthenticated],
-          public_viewer: [...ROLE_TOOLS.public_viewer],
-          analyst: [...ROLE_TOOLS.analyst],
-          admin: [...ROLE_TOOLS.admin],
-        };
+    this.roleTools = copyRoleMap(options.roleTools ?? ROLE_TOOLS);
+    this.roleResources = copyRoleMap(options.roleResources ?? ROLE_RESOURCES);
+    this.rolePrompts = copyRoleMap(options.rolePrompts ?? ROLE_PROMPTS);
+    this.roleResources.unauthenticated = [];
+    this.rolePrompts.unauthenticated = [];
+    this.roleRanks = { ...DEFAULT_ROLE_RANKS, ...(options.roleRanks ?? {}) };
+  }
+
+  /** True for an authenticated role the active policy defines. */
+  public isKnownRole(role: string): boolean {
+    return role !== "unauthenticated" && Object.hasOwn(this.roleTools, role);
+  }
+
+  private rankOf(role: string): number {
+    return Object.hasOwn(this.roleRanks, role) ? this.roleRanks[role] : 0;
+  }
+
+  private unknownRoleContext(principal: string, role: string, authSource: SecurityContext["authSource"]): SecurityContext {
+    return {
+      principal,
+      role: "unauthenticated",
+      authenticated: false,
+      authSource,
+      scopes: [],
+      allowedTools: [...this.roleTools.unauthenticated],
+      denialReason: `Role '${role}' is not defined in the active policy.`,
+    };
   }
 
   /**
@@ -258,13 +315,16 @@ export class RBACManager {
     role: AuthenticatedRole,
     tenantId?: string
   ): SecurityContext {
+    if (!this.isKnownRole(role)) {
+      return this.unknownRoleContext(`stdio_local_${role}`, role, "stdio_local");
+    }
     const validTenant = validateTenantId(tenantId);
     return {
       principal: `stdio_local_${role}`,
       role,
       authenticated: true,
       authSource: "stdio_local",
-      scopes: [...DEFAULT_ROLE_SCOPES[role]],
+      scopes: defaultScopesForRole(role),
       allowedTools: [...this.roleTools[role]],
       ...(validTenant ? { tenantId: validTenant } : {}),
     };
@@ -334,6 +394,9 @@ export class RBACManager {
     // 1. Check production-safe env-configured API keys (constant-time SHA-256 compare)
     const envMatch = matchDigestRecord(candidateDigest, getEnvApiKeyEntries());
     if (envMatch) {
+      if (!this.isKnownRole(envMatch.role)) {
+        return this.unknownRoleContext(envMatch.principal, envMatch.role, "token");
+      }
       return {
         principal: envMatch.principal,
         role: envMatch.role,
@@ -398,17 +461,34 @@ export class RBACManager {
         extraObj.tenant_id
     );
 
-    let role: UserRole = "unauthenticated";
+    // Candidate roles: explicit db:role:<name> grants for roles the policy
+    // defines, plus the legacy built-in scope ladder. The highest rank wins.
+    const candidates: string[] = [];
+    for (const scope of scopeSet) {
+      if (scope.startsWith(ROLE_SCOPE_PREFIX)) {
+        const name = scope.slice(ROLE_SCOPE_PREFIX.length);
+        if (this.isKnownRole(name)) candidates.push(name);
+      }
+    }
     if (
       scopeSet.has("db:audit:read") ||
       scopeSet.has("db:pii:access") ||
       scopeSet.has("admin")
     ) {
-      role = "admin";
+      candidates.push("admin");
     } else if (scopeSet.has("db:execute:analytics") || scopeSet.has("analyst")) {
-      role = "analyst";
+      candidates.push("analyst");
     } else if (scopeSet.has("db:read:metadata") || scopeSet.has("viewer")) {
-      role = "public_viewer";
+      candidates.push("public_viewer");
+    }
+    let role: UserRole = "unauthenticated";
+    for (const candidate of candidates) {
+      if (
+        this.isKnownRole(candidate) &&
+        (role === "unauthenticated" || this.rankOf(candidate) > this.rankOf(role))
+      ) {
+        role = candidate;
+      }
     }
 
     if (role === "unauthenticated") {
@@ -448,14 +528,16 @@ export class RBACManager {
   }
 
   public canAccessResource(role: UserRole, uri: string): boolean {
-    const allowed = Object.hasOwn(ROLE_RESOURCES, role)
-      ? ROLE_RESOURCES[role]
+    const allowed = Object.hasOwn(this.roleResources, role)
+      ? this.roleResources[role]
       : [];
     return allowed.includes(uri);
   }
 
   public canAccessPrompt(role: UserRole, promptName: string): boolean {
-    const allowed = Object.hasOwn(ROLE_PROMPTS, role) ? ROLE_PROMPTS[role] : [];
+    const allowed = Object.hasOwn(this.rolePrompts, role)
+      ? this.rolePrompts[role]
+      : [];
     return allowed.includes(promptName);
   }
 
@@ -474,7 +556,7 @@ export class RBACManager {
     resources: T[]
   ): T[] {
     const allowed = new Set(
-      Object.hasOwn(ROLE_RESOURCES, role) ? ROLE_RESOURCES[role] : []
+      Object.hasOwn(this.roleResources, role) ? this.roleResources[role] : []
     );
     return resources.filter((r) => allowed.has(r.uri));
   }
@@ -484,7 +566,7 @@ export class RBACManager {
     prompts: T[]
   ): T[] {
     const allowed = new Set(
-      Object.hasOwn(ROLE_PROMPTS, role) ? ROLE_PROMPTS[role] : []
+      Object.hasOwn(this.rolePrompts, role) ? this.rolePrompts[role] : []
     );
     return prompts.filter((p) => allowed.has(p.name));
   }

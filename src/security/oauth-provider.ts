@@ -59,14 +59,15 @@ export class OAuthConfigError extends Error {
   }
 }
 
-const VALID_ROLES = new Set<AuthenticatedRole>([
-  "public_viewer",
-  "analyst",
-  "admin",
-]);
+/** Syntactic role-name check; membership in the policy is verified at server start. */
+const ROLE_NAME_REGEX = /^[a-z][a-z0-9_]{1,31}$/;
+const RESERVED_ROLE_NAMES = new Set(["unauthenticated", "system"]);
+function isValidRoleName(role: string): boolean {
+  return ROLE_NAME_REGEX.test(role) && !RESERVED_ROLE_NAMES.has(role);
+}
 
 /** Canonical mcp-secure-db scope granted for each role (consumed by RBACManager.resolveFromOAuth). */
-const ROLE_SCOPE: Record<AuthenticatedRole, string> = {
+const ROLE_SCOPE: Record<string, string> = {
   public_viewer: "db:read:metadata",
   analyst: "db:execute:analytics",
   admin: "db:audit:read",
@@ -79,7 +80,7 @@ const TRUSTABLE_SCOPES = new Set([
   "db:pii:access",
 ]);
 
-const ROLE_RANK: Record<AuthenticatedRole, number> = {
+const ROLE_RANK: Record<string, number> = {
   public_viewer: 1,
   analyst: 2,
   admin: 3,
@@ -169,9 +170,9 @@ export function readOAuthConfigFromEnv(
     }
     roleMap = Object.create(null);
     for (const [idpValue, role] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof role !== "string" || !VALID_ROLES.has(role as AuthenticatedRole)) {
+      if (typeof role !== "string" || !isValidRoleName(role)) {
         throw new OAuthConfigError(
-          `MCP_SECURE_DB_OAUTH_ROLE_MAP value for '${idpValue}' must be one of public_viewer, analyst, admin.`
+          `MCP_SECURE_DB_OAUTH_ROLE_MAP value for '${idpValue}' must be a role name (public_viewer, analyst, admin or a custom role).`
         );
       }
       roleMap[idpValue] = role as AuthenticatedRole;
@@ -252,7 +253,12 @@ export function mapClaimsToIdentity(
   for (const value of claimStrings(readClaim(payload, config.roleClaim))) {
     if (Object.hasOwn(config.roleMap, value)) roles.add(config.roleMap[value]);
   }
-  const orderedRoles = [...roles].sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a]);
+  // Built-in roles by rank first; custom roles follow (RBAC applies policy ranks).
+  const builtinRoles = [...roles]
+    .filter((r) => Object.hasOwn(ROLE_RANK, r))
+    .sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a]);
+  const customRoles = [...roles].filter((r) => !Object.hasOwn(ROLE_RANK, r)).sort();
+  const orderedRoles = [...builtinRoles, ...customRoles];
 
   const tenantRaw = readClaim(payload, config.tenantClaim);
   const email = typeof payload.email === "string" ? payload.email : undefined;
@@ -264,8 +270,12 @@ export function mapClaimsToIdentity(
       ...(typeof tenantRaw === "string" && tenantRaw ? { tenant_id: tenantRaw } : {}),
       roles: orderedRoles,
     },
-    // Only the highest mapped role is granted, so RBAC resolution is unambiguous.
-    permissions: orderedRoles.length > 0 ? [ROLE_SCOPE[orderedRoles[0]]] : [],
+    // The highest built-in role's scope, plus db:role:<name> for each custom
+    // role; RBAC picks the highest-ranked role the policy defines.
+    permissions: [
+      ...(builtinRoles.length > 0 ? [ROLE_SCOPE[builtinRoles[0]]] : []),
+      ...customRoles.map((r) => `db:role:${r}`),
+    ],
   };
 }
 

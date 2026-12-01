@@ -17,7 +17,21 @@ const SAFE_IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const SAFE_TOOL_NAME_REGEX = /^[a-z][a-z0-9_]{1,63}$/;
 const NESTED_QUANTIFIER_REGEX = /\([^)]*[+*][^)]*\)[+*?]/;
 
-const AuthenticatedRoleSchema = z.enum(["public_viewer", "analyst", "admin"]);
+/** Built-in roles that exist in every policy (with empty grants unless configured). */
+export const BUILTIN_ROLE_NAMES = ["public_viewer", "analyst", "admin"] as const;
+/** Names no policy role may use. */
+export const RESERVED_ROLE_NAMES = new Set(["unauthenticated", "system"]);
+export const MAX_POLICY_ROLES = 32;
+/** Role names: lowercase, start with a letter, 2-32 characters. */
+export const ROLE_NAME_REGEX = /^[a-z][a-z0-9_]{1,31}$/;
+
+const RoleNameSchema = z
+  .string()
+  .regex(ROLE_NAME_REGEX, "Role names must match ^[a-z][a-z0-9_]{1,31}$")
+  .refine((n) => !RESERVED_ROLE_NAMES.has(n), "Role name is reserved");
+
+// Role references in templates / adhoc_sql; checked against declared roles below.
+const AuthenticatedRoleSchema = RoleNameSchema;
 
 export const RateLimitPolicySchema = z
   .object({
@@ -39,12 +53,21 @@ export const RolePolicySchema = z
       .regex(SAFE_IDENTIFIER_REGEX, "Invalid PostgreSQL role identifier")
       .optional(),
     allow_pii: z.boolean().optional(),
+    /** May read the security audit log (tool and /metrics). Default: admin only. */
+    can_read_audit: z.boolean().optional(),
+    /**
+     * Precedence when one identity maps to several roles (highest wins).
+     * Defaults: public_viewer 10, analyst 20, admin 30, custom roles 15.
+     */
+    rank: z.number().int().min(1).max(1000).optional(),
     /**
      * Allow this role to query without a verified tenant when
      * tenant_isolation.require_tenant_id is on. Off for every role by default.
      */
     bypass_tenant_requirement: z.boolean().optional(),
     rate_limit: RateLimitPolicySchema.optional(),
+    /** Budget for verify_query_safety dry runs. */
+    validation_rate_limit: RateLimitPolicySchema.optional(),
   })
   .strict();
 
@@ -211,13 +234,14 @@ export const PolicyFileSchema = z
       max_rows: 1000,
       max_offset: 10000,
     }),
+    // Built-in roles (public_viewer, analyst, admin) always exist; any other key
+    // declares a custom role.
     roles: z
-      .object({
-        public_viewer: RolePolicySchema.default({ tables: [], views: [] }),
-        analyst: RolePolicySchema.default({ tables: [], views: [] }),
-        admin: RolePolicySchema.default({ tables: [], views: [], allow_pii: true }),
-      })
-      .strict(),
+      .record(RoleNameSchema, RolePolicySchema)
+      .refine(
+        (r) => Object.keys(r).length <= MAX_POLICY_ROLES,
+        `At most ${MAX_POLICY_ROLES} roles may be declared`
+      ),
     pii: PiiPolicySchema.default({
       columns: {},
       auto_tag_patterns: [...DEFAULT_PII_AUTO_TAG_PATTERNS],
@@ -238,6 +262,41 @@ export const PolicyFileSchema = z
         });
       }
       names.add(t.name);
+    }
+    const declared = new Set<string>([
+      ...BUILTIN_ROLE_NAMES,
+      ...Object.keys(doc.roles),
+    ]);
+    doc.adhoc_sql.allowed_roles.forEach((r, i) => {
+      if (!declared.has(r)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["adhoc_sql", "allowed_roles", i],
+          message: `Unknown role '${r}' (declare it under roles)`,
+        });
+      }
+    });
+    doc.templates.forEach((t, ti) => {
+      t.allowed_roles.forEach((r, i) => {
+        if (!declared.has(r)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["templates", ti, "allowed_roles", i],
+            message: `Unknown role '${r}' (declare it under roles)`,
+          });
+        }
+      });
+    });
+    if (doc.engine.type === "postgres") {
+      for (const [name, role] of Object.entries(doc.roles)) {
+        if (!(BUILTIN_ROLE_NAMES as readonly string[]).includes(name) && !role.pg_role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["roles", name, "pg_role"],
+            message: `Custom role '${name}' needs pg_role on the postgres engine`,
+          });
+        }
+      }
     }
     if (doc.adhoc_sql.default_limit > doc.adhoc_sql.max_rows) {
       ctx.addIssue({

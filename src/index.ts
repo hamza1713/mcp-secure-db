@@ -32,9 +32,16 @@ import {
 } from "./observability/logger.js";
 import { SecurityContext, UserRole } from "./types.js";
 import { VERSION } from "./version.js";
+import {
+  InflightTracker,
+  installGracefulShutdown,
+  isProcessShutdownClaimed,
+} from "./lifecycle/shutdown.js";
 import type { OAuthProvider } from "mcp-use/oauth";
 import {
-  oauthProviderFromEnv,
+  createSecureDbOAuthProvider,
+  OAuthConfigError,
+  readOAuthConfigFromEnv,
   type SecureDbOAuthUser,
 } from "./security/oauth-provider.js";
 
@@ -67,6 +74,8 @@ export interface CreateSecureMcpServerOptions {
 
 export interface SecureMcpServerInstance {
   server: MCPServer;
+  /** In-flight tool calls; draining makes /readyz fail and refuses new calls. */
+  inflight: InflightTracker;
   engine: QueryEngine;
   policy: ResolvedPolicy;
   rbac: RBACManager;
@@ -97,20 +106,16 @@ export interface SecureMcpServerInstance {
 }
 
 function buildRoleToolsForPolicy(policy: ResolvedPolicy): Record<UserRole, string[]> {
-  const map: Record<UserRole, string[]> = {
-    unauthenticated: ["whoami"],
-    public_viewer: ["whoami", "list_tables", "describe_table"],
-    analyst: ["whoami", "list_tables", "describe_table"],
-    admin: ["whoami", "list_tables", "describe_table", "get_security_audit_log"],
-  };
+  const map: Record<string, string[]> = { unauthenticated: ["whoami"] };
+  for (const [name, role] of Object.entries(policy.roles)) {
+    map[name] = ["whoami", "list_tables", "describe_table"];
+    if (role.canReadAudit) map[name].push("get_security_audit_log");
+    if (policy.adhocSql.enabled) map[name].push("verify_query_safety");
+  }
 
   if (policy.adhocSql.enabled) {
-    map.public_viewer.push("verify_query_safety");
-    map.analyst.push("verify_query_safety");
-    map.admin.push("verify_query_safety");
-
     for (const r of policy.adhocSql.allowedRoles) {
-      if (!map[r].includes("execute_analytical_sql")) {
+      if (Object.hasOwn(map, r) && !map[r].includes("execute_analytical_sql")) {
         map[r].push("execute_analytical_sql");
       }
     }
@@ -118,13 +123,57 @@ function buildRoleToolsForPolicy(policy: ResolvedPolicy): Record<UserRole, strin
 
   for (const tmpl of policy.templates) {
     for (const role of tmpl.allowed_roles) {
-      if (!map[role].includes(tmpl.name)) {
+      if (Object.hasOwn(map, role) && !map[role].includes(tmpl.name)) {
         map[role].push(tmpl.name);
       }
     }
   }
 
-  return map;
+  return map as Record<UserRole, string[]>;
+}
+
+/** Resources, prompts and ranks per role, derived from the policy's role capabilities. */
+function buildRoleAccessForPolicy(policy: ResolvedPolicy): {
+  roleResources: Record<string, string[]>;
+  rolePrompts: Record<string, string[]>;
+  roleRanks: Record<string, number>;
+} {
+  const roleResources: Record<string, string[]> = { unauthenticated: [] };
+  const rolePrompts: Record<string, string[]> = { unauthenticated: [] };
+  const roleRanks: Record<string, number> = {};
+  for (const [name, role] of Object.entries(policy.roles)) {
+    roleResources[name] = ["schema://catalog", "policy://security-rules"];
+    rolePrompts[name] = [];
+    if (policy.adhocSql.allowedRoles.includes(name)) {
+      rolePrompts[name].push("executive_analytics");
+    }
+    if (role.canReadAudit) rolePrompts[name].push("red_team_security_audit");
+    roleRanks[name] = role.rank;
+  }
+  return { roleResources, rolePrompts, roleRanks };
+}
+
+/**
+ * Builds the OAuth provider from MCP_SECURE_DB_OAUTH_* settings, rejecting a role
+ * map that targets a role the active policy does not define.
+ */
+function oauthProviderForPolicy(policy: ResolvedPolicy) {
+  const config = readOAuthConfigFromEnv();
+  if (!config) return undefined;
+  const unknown = [...new Set(Object.values(config.roleMap))].filter(
+    (role) => !Object.hasOwn(policy.roles, role)
+  );
+  if (unknown.length > 0) {
+    throw new OAuthConfigError(
+      `MCP_SECURE_DB_OAUTH_ROLE_MAP targets role(s) not defined in the policy: ${unknown.join(", ")}.`
+    );
+  }
+  return createSecureDbOAuthProvider(config);
+}
+
+/** True when the role may read the audit log tool and /metrics. */
+function roleCanReadAudit(policy: ResolvedPolicy, role: UserRole): boolean {
+  return Object.hasOwn(policy.roles, role) && policy.roles[role].canReadAudit;
 }
 
 export function createSecureMcpServer(
@@ -147,17 +196,24 @@ export function createSecureMcpServer(
     policy.mode === "default_demo" && policy.templates.length === 0
       ? ROLE_TOOLS
       : buildRoleToolsForPolicy(policy);
-  const rbac = new RBACManager({ roleTools });
+  const rbac = new RBACManager({ roleTools, ...buildRoleAccessForPolicy(policy) });
+  const inflight = new InflightTracker();
 
   const queryRateLimiter =
     options.rateLimiter ??
     (policy.mode === "file"
       ? new RateLimiter(policy.rateLimits)
       : defaultRateLimiter);
-  const dryRunRateLimiter = options.validationLimiter ?? validationRateLimiter;
+  const dryRunRateLimiter =
+    options.validationLimiter ??
+    (policy.mode === "file"
+      ? new RateLimiter(policy.validationRateLimits)
+      : validationRateLimiter);
 
   const oauthProvider =
-    options.oauth === undefined ? oauthProviderFromEnv() : options.oauth ?? undefined;
+    options.oauth === undefined
+      ? oauthProviderForPolicy(policy)
+      : options.oauth ?? undefined;
 
   // ServerConfig's OAuth branch is generic over the user type; the instance is
   // exposed as a plain MCPServer because callbacks read ctx.auth defensively.
@@ -373,6 +429,12 @@ export function createSecureMcpServer(
   );
 
   server.get("/readyz", async (c) => {
+    if (inflight.draining) {
+      return c.json(
+        { status: "draining", service: "mcp-secure-db", engine: policy.engine.type },
+        503
+      );
+    }
     const ready = await engine.healthCheck();
     const poolStats = engine.getPoolStats?.();
     return c.json(
@@ -428,7 +490,7 @@ export function createSecureMcpServer(
             401
           );
         }
-        if (secCtx.role !== "admin") {
+        if (!roleCanReadAudit(policy, secCtx.role)) {
           return c.json(
             {
               error:
@@ -458,6 +520,17 @@ export function createSecureMcpServer(
   });
 
   server.use("mcp:tools/call", async (ctx, next) => {
+    if (inflight.draining) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "ServerShuttingDown: this instance is shutting down and accepts no new calls. Retry the request.",
+          },
+        ],
+        isError: true,
+      } as any;
+    }
     const toolName = ctx.params.name;
     const argToken =
       typeof ctx.params.arguments?.token === "string"
@@ -470,7 +543,7 @@ export function createSecureMcpServer(
       const minRole = tmpl
         ? tmpl.definition.allowed_roles.join("|")
         : toolName === "get_security_audit_log"
-          ? "admin"
+          ? "role with can_read_audit"
           : toolName === "execute_analytical_sql"
             ? policy.adhocSql.enabled
               ? policy.adhocSql.allowedRoles.join("|")
@@ -479,7 +552,12 @@ export function createSecureMcpServer(
       return denyToolCall(secCtx, toolName, minRole, `CALL ${toolName}`);
     }
 
-    return next();
+    const release = inflight.enter();
+    try {
+      return await next();
+    } finally {
+      release();
+    }
   });
 
   server.use("mcp:resources/list", async (ctx, next) => {
@@ -574,6 +652,7 @@ export function createSecureMcpServer(
               policyMode: policy.mode,
               adhocSqlEnabled: policy.adhocSql.enabled,
               tenantIsolationEnabled: policy.tenantIsolation.enabled,
+              ...(secCtx.denialReason ? { denialReason: secCtx.denialReason } : {}),
               notice:
                 secCtx.role === "unauthenticated"
                   ? "Default-deny active: supply valid OAuth or Bearer credentials to access database metadata or query tools."
@@ -885,7 +964,7 @@ export function createSecureMcpServer(
       return denyToolCall(
         secCtx,
         "get_security_audit_log",
-        "admin",
+        "role with can_read_audit",
         "CALL get_security_audit_log",
         requestId
       );
@@ -1340,6 +1419,7 @@ Verify that blocked attempts are recorded in the audit log.`,
 
   return {
     server,
+    inflight,
     engine,
     policy,
     rbac,
@@ -1381,16 +1461,20 @@ export const handleReadSecurityRulesResource =
 // ==========================================
 // GRACEFUL SHUTDOWN
 // ==========================================
-let shutdownHookInstalled = false;
-if (!shutdownHookInstalled && process.env.VITEST !== "true") {
-  shutdownHookInstalled = true;
-  const gracefulShutdown = () => {
-    void activeEngine.close().finally(() => {
-      process.exit(0);
+// Used when this module is the entry point (`mcp-use start`). The CLI claims
+// shutdown handling for its own instance, so this default hook stays out of the
+// way there. Deferred so an importing entry point can claim it first.
+if (process.env.VITEST !== "true") {
+  setImmediate(() => {
+    if (isProcessShutdownClaimed()) return;
+    installGracefulShutdown({
+      inflight: defaultInstance.inflight,
+      steps: [
+        { name: "close server", run: () => defaultInstance.server.close() },
+        { name: "close engine", run: () => activeEngine.close() },
+      ],
     });
-  };
-  process.once("SIGINT", gracefulShutdown);
-  process.once("SIGTERM", gracefulShutdown);
+  });
 }
 
 const defaultServer: MCPServer = defaultInstance.server;
