@@ -3,8 +3,8 @@ name: mcp-secure-db
 description: Zero-trust SQL MCP gateway with declarative policy, AST validation and audited, rate-limited database access for AI agents
 type: application
 # Both versions are bumped by release-please on every release.
-version: 1.0.0 # x-release-please-version
-appVersion: "1.0.0" # x-release-please-version
+version: 1.0.0  # x-release-please-version
+appVersion: "1.0.0"  # x-release-please-version
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/hamza1713/mcp-secure-db
 sources:
@@ -16,4 +16,5 @@ keywords:
   - security
   - gateway
   - postgresql
-license: MIT
+annotations:
+  artifacthub.io/license: MIT
