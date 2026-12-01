@@ -1,0 +1,20 @@
+{
+  "scenario": "adhoc",
+  "targetRatePerSecond": 100,
+  "duration": "60s",
+  "requests": 5972,
+  "achievedRatePerSecond": 99.54288599459161,
+  "httpFailedRate": 0,
+  "checksPassedRate": 1,
+  "wrongOutcomes": 0,
+  "latencyMs": {
+    "p50": 9.7407575,
+    "p90": 60.85330360000005,
+    "p95": 136.95057369999978,
+    "max": 691.514045
+  },
+  "allowedP95Ms": 136.95057369999978,
+  "deniedP95Ms": null,
+  "droppedIterations": 28,
+  "thresholdsPassed": true
+}

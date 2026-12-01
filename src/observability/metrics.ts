@@ -91,6 +91,7 @@ export class MetricsRegistry {
   private auditChainSeq = 0;
   private poolStats: SqliteWorkerPoolStats | null = null;
   private extraCounters = new Map<string, { help: string; values: Map<string, number> }>();
+  private pgPoolStats: { max: number; total: number; idle: number; waiting: number } | null = null;
   private readonly startedAtEpochSec = Math.floor(Date.now() / 1000);
 
   public incRequest(
@@ -160,6 +161,12 @@ export class MetricsRegistry {
 
   public setAuditChainSeq(seq: number): void {
     this.auditChainSeq = Math.max(0, Math.trunc(seq));
+  }
+
+  public setPgPoolStats(
+    stats: { max: number; total: number; idle: number; waiting: number } | null
+  ): void {
+    this.pgPoolStats = stats;
   }
 
   public setSqlitePoolStats(stats: SqliteWorkerPoolStats | null): void {
@@ -238,6 +245,17 @@ export class MetricsRegistry {
       );
     }
 
+    if (this.pgPoolStats) {
+      lines.push(
+        "# HELP mcp_secure_db_pg_pool_connections PostgreSQL connection pool size and usage.",
+        "# TYPE mcp_secure_db_pg_pool_connections gauge",
+        `mcp_secure_db_pg_pool_connections{state="max"} ${this.pgPoolStats.max}`,
+        `mcp_secure_db_pg_pool_connections{state="total"} ${this.pgPoolStats.total}`,
+        `mcp_secure_db_pg_pool_connections{state="idle"} ${this.pgPoolStats.idle}`,
+        `mcp_secure_db_pg_pool_connections{state="waiting"} ${this.pgPoolStats.waiting}`
+      );
+    }
+
     for (const [name, counter] of [...this.extraCounters.entries()].sort()) {
       lines.push(`# HELP ${name} ${counter.help}`, `# TYPE ${name} counter`);
       for (const [labels, val] of [...counter.values.entries()].sort()) {
@@ -250,6 +268,7 @@ export class MetricsRegistry {
 
   public reset(): void {
     this.extraCounters.clear();
+    this.pgPoolStats = null;
     this.requestCounters.clear();
     this.blockCounters.clear();
     this.rowsReturnedCounters.clear();

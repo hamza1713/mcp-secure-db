@@ -265,6 +265,30 @@ describe("OAuth / OIDC JWT provider", () => {
       expect((await toolNames(instance, token)).names).toEqual(["whoami"]);
     });
 
+    it("accepts an issuer with a trailing slash exactly as configured (Auth0 style)", async () => {
+      const slashIssuer = `${issuer}/`;
+      const slashed = createSecureMcpServer({
+        oauth: createSecureDbOAuthProvider({ ...config, issuer: slashIssuer }),
+      });
+      try {
+        const good = signJwt(privateKey, kid, { ...baseClaims(), iss: slashIssuer, groups: ["db-viewers"] });
+        expect((await toolNames(slashed, good)).names).toContain("list_tables");
+        // Without the slash the issuer no longer matches
+        const noSlash = signJwt(privateKey, kid, { ...baseClaims(), groups: ["db-viewers"] });
+        expect((await toolNames(slashed, noSlash)).status).toBe(401);
+      } finally {
+        await slashed.engine.close();
+      }
+      expect(
+        readOAuthConfigFromEnv({
+          MCP_SECURE_DB_OAUTH_ISSUER: "https://tenant.example.auth0.com/",
+          MCP_SECURE_DB_OAUTH_JWKS_URL: "https://tenant.example.auth0.com/.well-known/jwks.json",
+          MCP_SECURE_DB_OAUTH_AUTHORIZATION_ENDPOINT: "https://tenant.example.auth0.com/authorize",
+          MCP_SECURE_DB_OAUTH_TOKEN_ENDPOINT: "https://tenant.example.auth0.com/oauth/token",
+        })!.issuer
+      ).toBe("https://tenant.example.auth0.com/");
+    });
+
     it("keeps operational probes reachable without a token", async () => {
       const res = await instance.server.fetch(new Request("http://localhost/healthz"));
       expect(res.status).toBe(200);

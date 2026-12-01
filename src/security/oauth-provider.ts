@@ -153,7 +153,9 @@ export function readOAuthConfigFromEnv(
     return value;
   };
 
-  const issuer = issuerRaw.replace(/\/+$/, "");
+  // Kept exactly as configured: the iss claim is compared verbatim, and some
+  // providers (e.g. Auth0) issue tokens whose iss ends with a slash.
+  const issuer = issuerRaw;
   parseUrl("MCP_SECURE_DB_OAUTH_ISSUER", issuer);
 
   let roleMap: Record<string, AuthenticatedRole> = { ...DEFAULT_ROLE_MAP };

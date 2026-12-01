@@ -104,8 +104,51 @@ jobs:
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/02-roles.sql
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/03-rls.sql
 
-      - name: Run live PostgreSQL integration test suite
+      - name: Start Keycloak with the test realm (live OAuth tests)
+        run: |
+          docker run -d --name keycloak -p 8080:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+            -e KC_BOOTSTRAP_ADMIN_PASSWORD=ci-only-admin \
+            -e KC_HOSTNAME=http://localhost:8080 \
+            -v "$GITHUB_WORKSPACE/docker/keycloak:/opt/keycloak/data/import:ro" \
+            quay.io/keycloak/keycloak:26.4.0 start-dev --import-realm
+          for i in $(seq 1 90); do
+            curl -sf http://localhost:8080/realms/mcp/.well-known/openid-configuration > /dev/null && exit 0
+            sleep 2
+          done
+          docker logs keycloak | tail -50
+          exit 1
+
+      - name: Run live integration test suite (PostgreSQL, Redis, Keycloak)
         env:
           PG_TEST_URL: postgres://mcp_gateway:mcp_gateway_test_pw@localhost:5432/mcp_analytics
           REDIS_TEST_URL: redis://localhost:6379
+          KEYCLOAK_URL: http://localhost:8080
         run: pnpm run test:integration
+
+  load-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start the load-test stack (two gateways, nginx, PostgreSQL, Redis)
+        run: docker compose -f docker-compose.load.yml up --build -d --wait
+
+      - name: Run the k6 smoke scenario
+        run: |
+          mkdir -p bench/load
+          docker compose -f docker-compose.load.yml --profile k6 run --rm k6 run \
+            -e SCENARIO=smoke -e RESULT_FILE=/results/ci-smoke.json /scripts/gateway.js
+
+      - name: Keep the smoke summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-smoke-summary
+          path: bench/load/ci-smoke.json
+          if-no-files-found: ignore
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.load.yml down -v

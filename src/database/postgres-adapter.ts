@@ -1,5 +1,6 @@
 import pg from "pg";
 const { Pool } = pg;
+import type { PgPoolStats } from "./query-engine.js";
 import {
   QueryExecutionResult,
   TableMetadata,
@@ -375,6 +376,15 @@ export class PostgresQueryEngine implements QueryEngine {
     }
   }
 
+  public getPgPoolStats(): PgPoolStats {
+    return {
+      max: this.options.maxConnections,
+      total: this.pool.totalCount,
+      idle: this.pool.idleCount,
+      waiting: this.pool.waitingCount,
+    };
+  }
+
   public async healthCheck(): Promise<boolean> {
     let client: pg.PoolClient | null = null;
     try {
@@ -629,7 +639,33 @@ export class PostgresQueryEngine implements QueryEngine {
     execCtx?: ExecutionContextOptions
   ): Promise<QueryExecutionResult> {
     const startTime = performance.now();
-    const client = await this.pool.connect();
+    let client: pg.PoolClient;
+    try {
+      client = await this.pool.connect();
+    } catch (err: any) {
+      // No connection available (pool exhausted or database unreachable). Audit
+      // it like any other failed execution so the record has no gaps.
+      this.audit.log({
+        requestId: execCtx?.requestId,
+        principal,
+        role,
+        tenantId: execCtx?.tenantId,
+        tool: toolName,
+        query: sqlToRun,
+        status: "ERROR",
+        ruleFired: "db_connection_unavailable",
+        executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100,
+        reason: `No PostgreSQL connection available: ${err?.message ?? err}`,
+      });
+      this.metrics.incCounter(
+        "mcp_secure_db_db_connection_failures_total",
+        "Queries that failed because no database connection was available (pool exhausted or database unreachable).",
+        { engine: "postgres" }
+      );
+      throw new Error(
+        `DatabaseUnavailable: no PostgreSQL connection available (${err?.message ?? err}). Retry the request.`
+      );
+    }
 
     try {
       const [beginCmd, ...restSessionCmds] = this.buildSessionInitSql(role);
