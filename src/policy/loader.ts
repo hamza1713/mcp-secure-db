@@ -101,6 +101,11 @@ export interface ResolvedPolicy {
   rateLimits: Record<UserRole, RateLimitTierConfig>;
   /** Budgets for verify_query_safety dry runs, per role. */
   validationRateLimits: Record<UserRole, RateLimitTierConfig>;
+  rateLimiting: {
+    store: "memory" | "redis";
+    keyPrefix: string;
+    commandTimeoutSeconds: number;
+  };
   pii: {
     explicitColumnsByTable: Record<string, Set<string>>;
     autoTagPatternSources: string[];
@@ -259,6 +264,11 @@ export function resolvePolicyObject(
     tenantBypassRoles: rolesWhere(roles, (r) => r.bypassTenantRequirement),
     rateLimits: tiersByRole(roles, (role) => role.rateLimit),
     validationRateLimits: tiersByRole(roles, (role) => role.validationRateLimit),
+    rateLimiting: {
+      store: doc.rate_limiting.store,
+      keyPrefix: doc.rate_limiting.key_prefix,
+      commandTimeoutSeconds: doc.rate_limiting.command_timeout_seconds,
+    },
     pii: {
       explicitColumnsByTable,
       autoTagPatternSources: [...doc.pii.auto_tag_patterns],
@@ -362,6 +372,7 @@ export function buildDefaultDemoPolicy(
     tenantBypassRoles: [],
     rateLimits: tiersByRole(demoRoles, (r) => r.rateLimit),
     validationRateLimits: tiersByRole(demoRoles, (r) => r.validationRateLimit),
+    rateLimiting: { store: "memory", keyPrefix: "mcpsdb:v1:", commandTimeoutSeconds: 1 },
     pii: {
       explicitColumnsByTable,
       autoTagPatternSources: [],

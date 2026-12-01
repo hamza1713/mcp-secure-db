@@ -346,6 +346,7 @@ async function main(): Promise<void> {
         ? [{ name: "close server", run: () => instance.server.close() }]
         : []),
       { name: "close engine", run: () => instance.engine.close() },
+      { name: "close rate-limit store", run: () => instance.closeResources() },
     ],
   });
 

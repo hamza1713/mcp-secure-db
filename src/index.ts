@@ -32,6 +32,13 @@ import {
 } from "./observability/logger.js";
 import { SecurityContext, UserRole } from "./types.js";
 import { VERSION } from "./version.js";
+import type { RateLimitStore } from "./security/rate-limit-store.js";
+import {
+  noopTelemetry,
+  Telemetry,
+  telemetryFromEnv,
+} from "./observability/telemetry.js";
+import { RedisRateLimitStore } from "./security/redis-rate-limit-store.js";
 import {
   InflightTracker,
   installGracefulShutdown,
@@ -65,6 +72,10 @@ export interface CreateSecureMcpServerOptions {
    * When a provider is active, every MCP request must carry a valid JWT access token.
    */
   oauth?: OAuthProvider<SecureDbOAuthUser> | null;
+  /** Shared store for rate limits (overrides the policy's rate_limiting.store). */
+  rateLimitStore?: RateLimitStore;
+  /** OpenTelemetry export (defaults to MCP_SECURE_DB_OTEL_ENABLED settings). */
+  telemetry?: Telemetry;
   rateLimiter?: RateLimiter;
   validationLimiter?: RateLimiter;
   metrics?: MetricsRegistry;
@@ -76,6 +87,11 @@ export interface SecureMcpServerInstance {
   server: MCPServer;
   /** In-flight tool calls; draining makes /readyz fail and refuses new calls. */
   inflight: InflightTracker;
+  /** Shared rate-limit store when one is configured (closed on shutdown). */
+  rateLimitStore?: RateLimitStore;
+  /** Closes resources owned by this instance other than the engine (e.g. Redis). */
+  closeResources: () => Promise<void>;
+  telemetry: Telemetry;
   engine: QueryEngine;
   policy: ResolvedPolicy;
   rbac: RBACManager;
@@ -171,6 +187,47 @@ function oauthProviderForPolicy(policy: ResolvedPolicy) {
   return createSecureDbOAuthProvider(config);
 }
 
+/**
+ * Builds the shared rate-limit store selected by MCP_SECURE_DB_RATE_LIMIT_STORE
+ * (if set) or the policy. Redis without MCP_SECURE_DB_REDIS_URL stops startup
+ * rather than silently falling back to per-process limits.
+ */
+function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undefined {
+  const envStore = process.env.MCP_SECURE_DB_RATE_LIMIT_STORE?.trim().toLowerCase();
+  if (envStore && envStore !== "memory" && envStore !== "redis") {
+    throw new Error(
+      `ConfigurationError: MCP_SECURE_DB_RATE_LIMIT_STORE must be "memory" or "redis" (got "${envStore}").`
+    );
+  }
+  const kind = (envStore as "memory" | "redis" | undefined) ?? policy.rateLimiting.store;
+  if (kind !== "redis") return undefined;
+  const url = process.env.MCP_SECURE_DB_REDIS_URL?.trim();
+  if (!url) {
+    throw new Error(
+      "ConfigurationError: rate-limit store is 'redis' but MCP_SECURE_DB_REDIS_URL is not set."
+    );
+  }
+  return new RedisRateLimitStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
+}
+
+/** Summarises a tool result for its trace span (error class and row count). */
+function toolSpanOutcome(result: any): { isError: boolean; errorType?: string; returnedRows?: number } {
+  const text: string | undefined = result?.content?.[0]?.text;
+  if (result?.isError) {
+    const match = typeof text === "string" ? /^([A-Za-z][A-Za-z0-9_]{0,63})\b/.exec(text) : null;
+    return { isError: true, errorType: match?.[1] ?? "tool_error" };
+  }
+  if (typeof text === "string" && text.startsWith("{")) {
+    try {
+      const body = JSON.parse(text);
+      if (typeof body?.rowCount === "number") return { isError: false, returnedRows: body.rowCount };
+    } catch {
+      // not JSON
+    }
+  }
+  return { isError: false };
+}
+
 /** True when the role may read the audit log tool and /metrics. */
 function roleCanReadAudit(policy: ResolvedPolicy, role: UserRole): boolean {
   return Object.hasOwn(policy.roles, role) && policy.roles[role].canReadAudit;
@@ -199,15 +256,33 @@ export function createSecureMcpServer(
   const rbac = new RBACManager({ roleTools, ...buildRoleAccessForPolicy(policy) });
   const inflight = new InflightTracker();
 
+  const rateLimitStore = options.rateLimitStore ?? rateLimitStoreForPolicy(policy);
+  const telemetry =
+    options.telemetry ?? telemetryFromEnv({ serviceVersion: VERSION, metrics: activeMetrics });
+  // Only attach the audit export sink when telemetry is configured.
+  const detachAuditSink =
+    telemetry === noopTelemetry
+      ? () => {}
+      : activeAudit.addSink((entry) => telemetry.emitAudit(entry));
+  const limiterOptions = (namespace: string) => ({
+    namespace,
+    metrics: activeMetrics,
+    ...(rateLimitStore
+      ? {
+          store: rateLimitStore,
+          commandTimeoutSeconds: policy.rateLimiting.commandTimeoutSeconds,
+        }
+      : {}),
+  });
   const queryRateLimiter =
     options.rateLimiter ??
-    (policy.mode === "file"
-      ? new RateLimiter(policy.rateLimits)
+    (policy.mode === "file" || rateLimitStore
+      ? new RateLimiter(policy.rateLimits, limiterOptions("query"))
       : defaultRateLimiter);
   const dryRunRateLimiter =
     options.validationLimiter ??
-    (policy.mode === "file"
-      ? new RateLimiter(policy.validationRateLimits)
+    (policy.mode === "file" || rateLimitStore
+      ? new RateLimiter(policy.validationRateLimits, limiterOptions("validation"))
       : validationRateLimiter);
 
   const oauthProvider =
@@ -435,13 +510,20 @@ export function createSecureMcpServer(
         503
       );
     }
-    const ready = await engine.healthCheck();
+    const engineReady = await engine.healthCheck();
+    // With a shared store, the gateway cannot serve queries while it is down.
+    const storeReady = rateLimitStore ? await queryRateLimiter.ping() : true;
+    const ready = engineReady && storeReady;
     const poolStats = engine.getPoolStats?.();
     return c.json(
       {
         status: ready ? "ready" : "not_ready",
         service: "mcp-secure-db",
         engine: policy.engine.type,
+        rateLimitStore: {
+          kind: rateLimitStore ? rateLimitStore.kind : "memory",
+          ok: storeReady,
+        },
         ...(poolStats ? { pool: poolStats } : {}),
       },
       ready ? 200 : 503
@@ -553,9 +635,23 @@ export function createSecureMcpServer(
     }
 
     const release = inflight.enter();
+    const args = (ctx.params.arguments ?? {}) as Record<string, unknown>;
+    const span = telemetry.startToolSpan({
+      tool: toolName,
+      role: secCtx.role,
+      principal: secCtx.principal,
+      sessionId: (ctx as any).session?.sessionId,
+      traceparent: (ctx.params as any)?._meta?.traceparent,
+      dbSystem: policy.engine.type === "postgres" ? "postgresql" : "sqlite",
+      queryText: typeof args.query === "string" ? args.query : undefined,
+    });
+    let outcome: ReturnType<typeof toolSpanOutcome> = { isError: true, errorType: "exception" };
     try {
-      return await next();
+      const result = await next();
+      outcome = toolSpanOutcome(result);
+      return result;
     } finally {
+      span.end(outcome);
       release();
     }
   });
@@ -756,7 +852,7 @@ export function createSecureMcpServer(
       );
     }
 
-    const rateCheck = dryRunRateLimiter.consumeQuerySlot(
+    const rateCheck = await dryRunRateLimiter.acquire(
       secCtx.principal,
       secCtx.role
     );
@@ -770,6 +866,10 @@ export function createSecureMcpServer(
         query,
         status: "BLOCKED_RATE_LIMIT",
         reason: rateCheck.reason,
+        ruleFired:
+          rateCheck.code === "STORE_UNAVAILABLE"
+            ? "rate_limit_store_unavailable"
+            : "BLOCKED_RATE_LIMIT",
       });
       activeMetrics.incRequest(
         "tools/call",
@@ -848,7 +948,7 @@ export function createSecureMcpServer(
       );
     }
 
-    const rateCheck = queryRateLimiter.consumeQuerySlot(
+    const rateCheck = await queryRateLimiter.acquire(
       secCtx.principal,
       secCtx.role
     );
@@ -862,6 +962,10 @@ export function createSecureMcpServer(
         query,
         status: "BLOCKED_RATE_LIMIT",
         reason: rateCheck.reason,
+        ruleFired:
+          rateCheck.code === "STORE_UNAVAILABLE"
+            ? "rate_limit_store_unavailable"
+            : "BLOCKED_RATE_LIMIT",
       });
       activeMetrics.incRequest(
         "tools/call",
@@ -898,7 +1002,7 @@ export function createSecureMcpServer(
         { requestId, tenantId: secCtx.tenantId }
       );
 
-      queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
+      await queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
       activeMetrics.incRequest(
         "tools/call",
         "execute_analytical_sql",
@@ -1217,7 +1321,7 @@ export function createSecureMcpServer(
           );
         }
 
-        const rateCheck = queryRateLimiter.consumeQuerySlot(
+        const rateCheck = await queryRateLimiter.acquire(
           secCtx.principal,
           secCtx.role
         );
@@ -1231,6 +1335,10 @@ export function createSecureMcpServer(
             query: pre.parameterizedSql,
             status: "BLOCKED_RATE_LIMIT",
             reason: rateCheck.reason,
+            ruleFired:
+              rateCheck.code === "STORE_UNAVAILABLE"
+                ? "rate_limit_store_unavailable"
+                : "BLOCKED_RATE_LIMIT",
           });
           activeMetrics.incRequest(
             "tools/call",
@@ -1267,7 +1375,7 @@ export function createSecureMcpServer(
             { requestId, tenantId: secCtx.tenantId }
           );
 
-          queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
+          await queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
           activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
           activeLogger.info({
             event: "template_executed",
@@ -1420,6 +1528,13 @@ Verify that blocked attempts are recorded in the audit log.`,
   return {
     server,
     inflight,
+    rateLimitStore,
+    telemetry,
+    closeResources: async () => {
+      detachAuditSink();
+      await rateLimitStore?.close();
+      await telemetry.shutdown();
+    },
     engine,
     policy,
     rbac,
@@ -1472,6 +1587,7 @@ if (process.env.VITEST !== "true") {
       steps: [
         { name: "close server", run: () => defaultInstance.server.close() },
         { name: "close engine", run: () => activeEngine.close() },
+        { name: "close rate-limit store", run: () => defaultInstance.closeResources() },
       ],
     });
   });

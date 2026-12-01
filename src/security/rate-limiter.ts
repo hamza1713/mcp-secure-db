@@ -1,4 +1,13 @@
+import crypto from "node:crypto";
 import { UserRole } from "../types.js";
+import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
+import {
+  DEFAULT_WINDOWS,
+  MemoryRateLimitStore,
+  RateLimitStore,
+  StoreConsumeResult,
+  WindowSettings,
+} from "./rate-limit-store.js";
 
 export class RateLimitExceededError extends Error {
   constructor(message: string) {
@@ -53,194 +62,194 @@ export const DEFAULT_VALIDATION_RATE_LIMITS: Record<
   },
 };
 
-export interface RateLimitCheckResult {
-  allowed: boolean;
-  reason?: string;
-  remainingQueries?: number;
-  remainingRows?: number;
+/** Outcome of a rate-limit check. A denial always carries a reason and code. */
+export type RateLimitDecision =
+  | { allowed: true; remainingQueries: number; remainingRows: number }
+  | {
+      allowed: false;
+      reason: string;
+      code: "QUERY_RATE" | "ROW_BUDGET" | "NO_ALLOWANCE" | "STORE_UNAVAILABLE";
+    };
+
+export interface RateLimiterOptions {
+  /** Where counters live. Defaults to a per-process memory store. */
+  store?: RateLimitStore;
+  /** Separates independent limiters sharing one store (e.g. "query", "validation"). */
+  namespace?: string;
+  /**
+   * Secret for hashing principals into store keys. Defaults to
+   * MCP_SECURE_DB_REDIS_KEY_SECRET; without one, keys use plain SHA-256.
+   */
+  keySecret?: string;
+  /** Upper bound for one store operation; a slower store counts as unavailable. */
+  commandTimeoutSeconds?: number;
+  /** Window lengths for the default memory store. */
+  windows?: WindowSettings;
+  /** Memory bound for the default memory store. */
+  maxTrackedPrincipals?: number;
+  metrics?: MetricsRegistry;
 }
 
-interface PrincipalState {
-  queryTimestamps: number[];
-  rowsConsumed: number;
-  windowStart: number;
-  lastSeen: number;
+const STORE_ERRORS_METRIC = "mcp_secure_db_rate_limit_store_errors_total";
+const STORE_ERRORS_HELP = "Rate-limit store operations that failed or timed out (calls were denied).";
+
+class StoreTimeoutError extends Error {}
+
+function withTimeout<T>(promise: Promise<T>, seconds: number): Promise<T> {
+  if (!(seconds > 0)) return promise;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new StoreTimeoutError(`rate-limit store did not answer within ${seconds}s`)),
+      seconds * 1000
+    );
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 /**
- * In-memory sliding-window rate limiter and row-budget accounting per principal.
- * Uses atomic check-and-consume (`consumeQuerySlot`) to close check-then-act races
- * and ensure failed, blocked, or timed-out queries still consume request quota.
+ * Per-principal query rate (sliding window) and row budget (fixed window).
+ *
+ * All checks are async because the store may be remote. Callers MUST await
+ * `acquire()`: a pending Promise is truthy, so reading `.allowed` from an
+ * un-awaited result would let every call through. If the store fails or times
+ * out, the call is denied (fail closed) and counted in
+ * `mcp_secure_db_rate_limit_store_errors_total`.
  */
 export class RateLimiter {
-  private states = new Map<string, PrincipalState>();
   private readonly limits: Record<UserRole, RateLimitTierConfig>;
-  private readonly windowDurationMs: number;
-  private readonly rowWindowDurationMs: number;
-  private readonly maxTrackedPrincipals: number;
+  private readonly store: RateLimitStore;
+  private readonly namespace: string;
+  private readonly keySecret?: string;
+  private readonly commandTimeoutSeconds: number;
+  private readonly metrics: MetricsRegistry;
 
   constructor(
     limits: Record<UserRole, RateLimitTierConfig> = DEFAULT_RATE_LIMITS,
-    windowDurationMs = 60_000,
-    rowWindowDurationMs = 3_600_000,
-    maxTrackedPrincipals = 10_000
+    options: RateLimiterOptions = {}
   ) {
     this.limits = limits;
-    this.windowDurationMs = windowDurationMs;
-    this.rowWindowDurationMs = rowWindowDurationMs;
-    this.maxTrackedPrincipals = maxTrackedPrincipals;
+    this.store =
+      options.store ??
+      new MemoryRateLimitStore(options.windows ?? DEFAULT_WINDOWS, options.maxTrackedPrincipals);
+    this.namespace = options.namespace ?? "query";
+    this.keySecret =
+      options.keySecret ?? (process.env.MCP_SECURE_DB_REDIS_KEY_SECRET?.trim() || undefined);
+    this.commandTimeoutSeconds =
+      options.commandTimeoutSeconds ?? (this.store.kind === "memory" ? 0 : 1);
+    this.metrics = options.metrics ?? metricsRegistry;
   }
 
-  private evictStalePrincipals(now: number): void {
-    if (this.states.size <= this.maxTrackedPrincipals) {
-      return;
-    }
-
-    const queryCutoff = now - this.windowDurationMs;
-    for (const [key, st] of this.states.entries()) {
-      const noRecentQueries =
-        st.queryTimestamps.length === 0 ||
-        st.queryTimestamps[st.queryTimestamps.length - 1] <= queryCutoff;
-      const rowWindowExpired = now - st.windowStart > this.rowWindowDurationMs;
-      if (noRecentQueries && rowWindowExpired) {
-        this.states.delete(key);
-      }
-    }
-
-    // If still above bound, evict least-recently-seen entries
-    if (this.states.size > this.maxTrackedPrincipals) {
-      const sorted = [...this.states.entries()].sort(
-        (a, b) => a[1].lastSeen - b[1].lastSeen
-      );
-      const toRemove = this.states.size - this.maxTrackedPrincipals;
-      for (let i = 0; i < toRemove; i++) {
-        this.states.delete(sorted[i][0]);
-      }
-    }
+  get storeKind(): RateLimitStore["kind"] {
+    return this.store.kind;
   }
 
-  private getOrCreateState(principal: string, now: number): PrincipalState {
-    let state = this.states.get(principal);
-    if (!state) {
-      this.evictStalePrincipals(now);
-      state = {
-        queryTimestamps: [],
-        rowsConsumed: 0,
-        windowStart: now,
-        lastSeen: now,
-      };
-      this.states.set(principal, state);
-    }
-    state.lastSeen = now;
-    return state;
+  /** Store key for a principal: namespaced and hashed (raw identities never reach the store). */
+  keyFor(principal: string): string {
+    const digest = this.keySecret
+      ? crypto.createHmac("sha256", this.keySecret).update(principal, "utf8").digest("hex")
+      : crypto.createHash("sha256").update(principal, "utf8").digest("hex");
+    return `${this.namespace}:${digest.slice(0, 32)}`;
   }
 
-  private evaluateState(
-    principal: string,
-    role: UserRole,
-    now: number,
-    consume: boolean
-  ): RateLimitCheckResult {
-    const tier = Object.hasOwn(this.limits, role)
-      ? this.limits[role]
-      : this.limits.unauthenticated;
-    if (tier.maxQueriesPerMinute === 0) {
-      return {
-        allowed: false,
-        reason: `Role '${role}' has no query execution allowance.`,
-      };
-    }
-
-    const state = this.getOrCreateState(principal, now);
-
-    // Clean query timestamps older than sliding query window
-    const cutoff = now - this.windowDurationMs;
-    state.queryTimestamps = state.queryTimestamps.filter((ts) => ts > cutoff);
-
-    // Reset row consumption if row window has expired
-    if (now - state.windowStart > this.rowWindowDurationMs) {
-      state.rowsConsumed = 0;
-      state.windowStart = now;
-    }
-
-    if (state.queryTimestamps.length >= tier.maxQueriesPerMinute) {
-      return {
-        allowed: false,
-        reason: `Rate limit exceeded for principal '${principal}': maximum ${tier.maxQueriesPerMinute} queries per minute.`,
-        remainingQueries: 0,
-        remainingRows: Math.max(0, tier.maxRowsPerHour - state.rowsConsumed),
-      };
-    }
-
-    if (state.rowsConsumed >= tier.maxRowsPerHour) {
-      return {
-        allowed: false,
-        reason: `Row budget exceeded for principal '${principal}': consumed ${state.rowsConsumed} of ${tier.maxRowsPerHour} rows per hour.`,
-        remainingQueries:
-          tier.maxQueriesPerMinute - state.queryTimestamps.length,
-        remainingRows: 0,
-      };
-    }
-
-    if (consume) {
-      state.queryTimestamps.push(now);
-    }
-
-    const usedCount = state.queryTimestamps.length;
-    return {
-      allowed: true,
-      remainingQueries: Math.max(
-        0,
-        tier.maxQueriesPerMinute - (consume ? usedCount : usedCount + 1)
-      ),
-      remainingRows: Math.max(0, tier.maxRowsPerHour - state.rowsConsumed),
-    };
+  private tierFor(role: UserRole): RateLimitTierConfig {
+    return Object.hasOwn(this.limits, role) ? this.limits[role] : this.limits.unauthenticated;
   }
 
-  public checkQueryAllowed(
-    principal: string,
-    role: UserRole,
-    now = Date.now()
-  ): RateLimitCheckResult {
-    return this.evaluateState(principal, role, now, false);
+  private storeFailed(op: string, err: unknown): void {
+    this.metrics.incCounter(STORE_ERRORS_METRIC, STORE_ERRORS_HELP, { op });
+    process.stderr.write(
+      `[mcp-secure-db] rate-limit store ${op} failed: ${(err as Error)?.message ?? err}\n`
+    );
   }
 
   /**
-   * Atomically verifies quota and consumes one query slot up front so concurrent
-   * calls cannot race past the limit and failed/timed-out queries still count.
+   * Checks the role's tier and, when allowed, consumes one query slot in the
+   * same atomic store operation, so failed or timed-out queries still count.
    */
-  public consumeQuerySlot(
-    principal: string,
-    role: UserRole,
-    now = Date.now()
-  ): RateLimitCheckResult {
-    return this.evaluateState(principal, role, now, true);
-  }
-
-  public recordQuery(principal: string, now = Date.now()): void {
-    const state = this.getOrCreateState(principal, now);
-    state.queryTimestamps.push(now);
-  }
-
-  public recordRows(principal: string, count: number, now = Date.now()): void {
-    const state = this.getOrCreateState(principal, now);
-    state.rowsConsumed += Math.max(0, count);
-  }
-
-  public getTrackedPrincipalCount(): number {
-    return this.states.size;
-  }
-
-  public reset(principal?: string): void {
-    if (principal) {
-      this.states.delete(principal);
-    } else {
-      this.states.clear();
+  async acquire(principal: string, role: UserRole): Promise<RateLimitDecision> {
+    const tier = this.tierFor(role);
+    if (tier.maxQueriesPerMinute === 0) {
+      return {
+        allowed: false,
+        code: "NO_ALLOWANCE",
+        reason: `Role '${role}' has no query execution allowance.`,
+      };
     }
+    let result: StoreConsumeResult;
+    try {
+      result = await withTimeout(
+        this.store.consume(this.keyFor(principal), tier),
+        this.commandTimeoutSeconds
+      );
+    } catch (err) {
+      this.storeFailed("consume", err);
+      return {
+        allowed: false,
+        code: "STORE_UNAVAILABLE",
+        reason: "Rate-limit store unavailable; request denied (fail closed).",
+      };
+    }
+    if (!result.allowed) {
+      return result.code === "QUERY_RATE"
+        ? {
+            allowed: false,
+            code: "QUERY_RATE",
+            reason: `Rate limit exceeded for principal '${principal}': maximum ${tier.maxQueriesPerMinute} queries per minute.`,
+          }
+        : {
+            allowed: false,
+            code: "ROW_BUDGET",
+            reason: `Row budget exceeded for principal '${principal}': consumed ${result.rowsUsed} of ${tier.maxRowsPerHour} rows per hour.`,
+          };
+    }
+    return {
+      allowed: true,
+      remainingQueries: Math.max(0, tier.maxQueriesPerMinute - result.queriesUsed),
+      remainingRows: Math.max(0, tier.maxRowsPerHour - result.rowsUsed),
+    };
+  }
+
+  /**
+   * Charges returned rows to the principal's budget. The budget is checked
+   * before a query runs, so one query may overshoot it by up to its row cap.
+   */
+  async recordRows(principal: string, count: number): Promise<void> {
+    if (!(count > 0)) return;
+    try {
+      await withTimeout(
+        this.store.addRows(this.keyFor(principal), count),
+        this.commandTimeoutSeconds
+      );
+    } catch (err) {
+      this.storeFailed("add_rows", err);
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      return await withTimeout(this.store.ping(), this.commandTimeoutSeconds || 1);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Keys tracked by the memory store; -1 for remote stores. */
+  getTrackedPrincipalCount(): number {
+    return this.store instanceof MemoryRateLimitStore ? this.store.trackedKeys : -1;
+  }
+
+  async reset(principal?: string): Promise<void> {
+    await this.store.reset(principal === undefined ? undefined : this.keyFor(principal));
+  }
+
+  async close(): Promise<void> {
+    await this.store.close();
   }
 }
 
 export const defaultRateLimiter = new RateLimiter();
-export const validationRateLimiter = new RateLimiter(
-  DEFAULT_VALIDATION_RATE_LIMITS
-);
+export const validationRateLimiter = new RateLimiter(DEFAULT_VALIDATION_RATE_LIMITS, {
+  namespace: "validation",
+});

@@ -1,0 +1,207 @@
+/**
+ * Redis-backed rate-limit store shared by every gateway replica.
+ *
+ * Each consume runs one Lua script, so the window check and the slot update
+ * are atomic across replicas, and the script reads Redis's own clock (TIME) so
+ * replicas with skewed clocks still agree. Keys for one principal share a hash
+ * tag (`{...}`), keeping them on one slot in Redis Cluster.
+ *
+ * `@redis/client` is loaded on first use, so deployments using the memory store
+ * never load it.
+ */
+import crypto from "node:crypto";
+import type {
+  RateLimitStore,
+  RateLimitTier,
+  StoreConsumeResult,
+  WindowSettings,
+} from "./rate-limit-store.js";
+import { DEFAULT_WINDOWS } from "./rate-limit-store.js";
+
+// KEYS: 1 = query window (sorted set), 2 = row counter, 3 = member sequence
+// ARGV: 1 = max queries, 2 = max rows, 3 = query window ms
+// Returns {allowed (1/0), code (0 ok, 1 query rate, 2 row budget), queries used, rows used}
+const CONSUME_SCRIPT = `
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local window = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+local used = redis.call('ZCARD', KEYS[1])
+local rows = tonumber(redis.call('GET', KEYS[2]) or '0')
+if used >= tonumber(ARGV[1]) then return {0, 1, used, rows} end
+if rows >= tonumber(ARGV[2]) then return {0, 2, used, rows} end
+local seq = redis.call('INCR', KEYS[3])
+redis.call('ZADD', KEYS[1], now, now .. '-' .. seq)
+redis.call('PEXPIRE', KEYS[1], window)
+redis.call('PEXPIRE', KEYS[3], window)
+return {1, 0, used + 1, rows}
+`;
+
+// KEYS: 1 = row counter. ARGV: 1 = rows to add, 2 = row window ms.
+// The row window is fixed: it starts with the first rows recorded.
+const ADD_ROWS_SCRIPT = `
+local total = redis.call('INCRBY', KEYS[1], ARGV[1])
+if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
+return total
+`;
+
+const sha1 = (s: string) => crypto.createHash("sha1").update(s, "utf8").digest("hex");
+const CONSUME_SHA = sha1(CONSUME_SCRIPT);
+const ADD_ROWS_SHA = sha1(ADD_ROWS_SCRIPT);
+
+export interface RedisRateLimitStoreOptions {
+  /** Redis URL, e.g. rediss://user:pass@host:6380/0. Never logged. */
+  url: string;
+  /** Prefix for every key (default "mcpsdb:v1:"). */
+  keyPrefix?: string;
+  windows?: WindowSettings;
+  connectTimeoutSeconds?: number;
+}
+
+type MinimalRedisClient = {
+  connect(): Promise<unknown>;
+  sendCommand<T = unknown>(args: ReadonlyArray<string>): Promise<T>;
+  close?: () => Promise<unknown>;
+  quit?: () => Promise<unknown>;
+  destroy?: () => void;
+  isReady: boolean;
+  on(event: "error", cb: (err: Error) => void): unknown;
+};
+
+export class RedisRateLimitStore implements RateLimitStore {
+  readonly kind = "redis" as const;
+  private client: MinimalRedisClient | null = null;
+  private connecting: Promise<MinimalRedisClient> | null = null;
+  private readonly prefix: string;
+  private readonly queryWindowMs: number;
+  private readonly rowWindowMs: number;
+
+  constructor(private readonly options: RedisRateLimitStoreOptions) {
+    if (!/^rediss?:\/\//.test(options.url)) {
+      throw new Error("RedisRateLimitStore: url must start with redis:// or rediss://");
+    }
+    this.prefix = options.keyPrefix ?? "mcpsdb:v1:";
+    const windows = options.windows ?? DEFAULT_WINDOWS;
+    this.queryWindowMs = Math.round(windows.queryWindowSeconds * 1000);
+    this.rowWindowMs = Math.round(windows.rowWindowSeconds * 1000);
+  }
+
+  private async getClient(): Promise<MinimalRedisClient> {
+    if (this.client?.isReady) return this.client;
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
+      const { createClient } = await import("@redis/client");
+      const client = createClient({
+        url: this.options.url,
+        // Fail fast while disconnected instead of queueing (the limiter then fails closed).
+        disableOfflineQueue: true,
+        socket: {
+          connectTimeout: Math.round((this.options.connectTimeoutSeconds ?? 2) * 1000),
+          reconnectStrategy: (retries: number) => Math.min(100 * 2 ** retries, 2000),
+        },
+      }) as unknown as MinimalRedisClient;
+      client.on("error", () => {
+        // Errors surface through failed commands; avoid an unhandled 'error' crash.
+      });
+      await client.connect();
+      this.client = client;
+      return client;
+    })();
+    try {
+      return await this.connecting;
+    } finally {
+      this.connecting = null;
+    }
+  }
+
+  private keys(key: string) {
+    // Hash tag keeps one principal's keys on a single cluster slot.
+    const base = `${this.prefix}{${key}}`;
+    return { queries: `${base}:q`, rows: `${base}:r`, seq: `${base}:s` };
+  }
+
+  private async evalScript<T>(
+    sha: string,
+    script: string,
+    keys: string[],
+    args: Array<string | number>
+  ): Promise<T> {
+    const client = await this.getClient();
+    const argv = [String(keys.length), ...keys, ...args.map(String)];
+    try {
+      return await client.sendCommand<T>(["EVALSHA", sha, ...argv]);
+    } catch (err: any) {
+      if (!String(err?.message ?? "").includes("NOSCRIPT")) throw err;
+      return client.sendCommand<T>(["EVAL", script, ...argv]);
+    }
+  }
+
+  async consume(key: string, tier: RateLimitTier): Promise<StoreConsumeResult> {
+    const k = this.keys(key);
+    const [allowed, code, queriesUsed, rowsUsed] = await this.evalScript<number[]>(
+      CONSUME_SHA,
+      CONSUME_SCRIPT,
+      [k.queries, k.rows, k.seq],
+      [tier.maxQueriesPerMinute, tier.maxRowsPerHour, this.queryWindowMs]
+    );
+    if (Number(allowed) === 1) {
+      return { allowed: true, queriesUsed: Number(queriesUsed), rowsUsed: Number(rowsUsed) };
+    }
+    return {
+      allowed: false,
+      code: Number(code) === 1 ? "QUERY_RATE" : "ROW_BUDGET",
+      queriesUsed: Number(queriesUsed),
+      rowsUsed: Number(rowsUsed),
+    };
+  }
+
+  async addRows(key: string, rows: number): Promise<void> {
+    const n = Math.max(0, Math.trunc(rows));
+    if (n === 0) return;
+    await this.evalScript(ADD_ROWS_SHA, ADD_ROWS_SCRIPT, [this.keys(key).rows], [n, this.rowWindowMs]);
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      const client = await this.getClient();
+      return (await client.sendCommand<string>(["PING"])) === "PONG";
+    } catch {
+      return false;
+    }
+  }
+
+  async reset(key?: string): Promise<void> {
+    const client = await this.getClient();
+    if (key) {
+      const k = this.keys(key);
+      await client.sendCommand(["DEL", k.queries, k.rows, k.seq]);
+      return;
+    }
+    // Remove every key under this store's prefix (SCAN, never KEYS).
+    let cursor = "0";
+    do {
+      const [next, found] = await client.sendCommand<[string, string[]]>([
+        "SCAN",
+        cursor,
+        "MATCH",
+        `${this.prefix}*`,
+        "COUNT",
+        "500",
+      ]);
+      cursor = String(next);
+      if (found.length > 0) await client.sendCommand(["DEL", ...found]);
+    } while (cursor !== "0");
+  }
+
+  async close(): Promise<void> {
+    const client = this.client;
+    this.client = null;
+    if (!client) return;
+    try {
+      if (client.close) await client.close();
+      else if (client.quit) await client.quit();
+    } catch {
+      client.destroy?.();
+    }
+  }
+}

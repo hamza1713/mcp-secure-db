@@ -32,6 +32,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     command:
       - "node"
       - "dist/cli.js"
@@ -52,6 +54,10 @@ services:
       MCP_SECURE_DB_AUDIT_HMAC_KEY: ${MCP_SECURE_DB_AUDIT_HMAC_KEY:-local-compose-audit-hmac-key-change-me}
       MCP_SECURE_DB_METRICS_TOKEN: ${MCP_SECURE_DB_METRICS_TOKEN:-local-compose-metrics-token-change-me}
       MCP_SECURE_DB_LOG_FORMAT: json
+      # Rate limits shared through Redis (queries are refused if Redis is down)
+      MCP_SECURE_DB_RATE_LIMIT_STORE: redis
+      MCP_SECURE_DB_REDIS_URL: redis://redis:6379
+      MCP_SECURE_DB_REDIS_KEY_SECRET: ${MCP_SECURE_DB_REDIS_KEY_SECRET:-local-compose-redis-key-secret-change-me}
       MCP_SECURE_DB_API_KEYS: ${MCP_SECURE_DB_API_KEYS:-[{"token":"local-compose-analyst-key","principal":"analyst@compose.local","role":"analyst","tenantId":"tenant_acme"},{"token":"local-compose-admin-key","principal":"admin@compose.local","role":"admin"}]}
     volumes:
       - audit_data:/app/data
@@ -61,6 +67,16 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mcp-secure-db-redis
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
 volumes:
   audit_data:

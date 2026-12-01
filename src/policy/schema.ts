@@ -180,6 +180,21 @@ export const TenantIsolationPolicySchema = z
   })
   .strict();
 
+export const RateLimitingPolicySchema = z
+  .object({
+    /**
+     * "memory" keeps limits per process; "redis" shares them across replicas
+     * (URL from MCP_SECURE_DB_REDIS_URL). If Redis is unreachable, calls are denied.
+     */
+    store: z.enum(["memory", "redis"]).default("memory"),
+    key_prefix: z
+      .string()
+      .regex(/^[a-zA-Z0-9:_-]{1,64}$/, "Invalid Redis key prefix")
+      .default("mcpsdb:v1:"),
+    command_timeout_seconds: z.number().min(0.05).max(30).default(1),
+  })
+  .strict();
+
 export const AdhocSqlPolicySchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -242,6 +257,11 @@ export const PolicyFileSchema = z
         (r) => Object.keys(r).length <= MAX_POLICY_ROLES,
         `At most ${MAX_POLICY_ROLES} roles may be declared`
       ),
+    rate_limiting: RateLimitingPolicySchema.default({
+      store: "memory",
+      key_prefix: "mcpsdb:v1:",
+      command_timeout_seconds: 1,
+    }),
     pii: PiiPolicySchema.default({
       columns: {},
       auto_tag_patterns: [...DEFAULT_PII_AUTO_TAG_PATTERNS],

@@ -496,6 +496,7 @@ export class AuditLogger {
   private hmacKey?: string;
   private dirEnsured = false;
   private persistenceFailureWarned = false;
+  private sinks: Array<(entry: AuditLogEntry) => void> = [];
   private chainInitialized = false;
   private lastSeq = 0;
   private lastHash = AUDIT_GENESIS_HASH;
@@ -714,7 +715,25 @@ export class AuditLogger {
       }
     }
 
+    // Fan out to export sinks only after the entry is signed and written, so the
+    // local chain stays the record of truth. A failing sink never blocks auditing.
+    for (const sink of this.sinks) {
+      try {
+        sink(fullEntry);
+      } catch {
+        // export is best effort
+      }
+    }
+
     return fullEntry;
+  }
+
+  /** Registers a callback that receives every signed entry (e.g. OTLP export). */
+  addSink(sink: (entry: AuditLogEntry) => void): () => void {
+    this.sinks.push(sink);
+    return () => {
+      this.sinks = this.sinks.filter((s) => s !== sink);
+    };
   }
 
   getChainState(): {

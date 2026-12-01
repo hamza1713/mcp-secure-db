@@ -422,27 +422,24 @@ describe("Phase 1 Security Hardening & Silent Bug Regression Suite", () => {
           analyst: { maxQueriesPerMinute: 3, maxRowsPerHour: 100 },
           admin: { maxQueriesPerMinute: 5, maxRowsPerHour: 100 },
         },
-        60_000,
-        3_600_000,
-        5
+        { maxTrackedPrincipals: 5 }
       );
 
-      const now = 5_000_000;
-      expect(limiter.consumeQuerySlot("burst-user", "analyst", now).allowed).toBe(true);
-      expect(limiter.consumeQuerySlot("burst-user", "analyst", now).allowed).toBe(true);
-      expect(limiter.consumeQuerySlot("burst-user", "analyst", now).allowed).toBe(true);
-      expect(limiter.consumeQuerySlot("burst-user", "analyst", now).allowed).toBe(false);
+      expect((await limiter.acquire("burst-user", "analyst")).allowed).toBe(true);
+      expect((await limiter.acquire("burst-user", "analyst")).allowed).toBe(true);
+      expect((await limiter.acquire("burst-user", "analyst")).allowed).toBe(true);
+      expect((await limiter.acquire("burst-user", "analyst")).allowed).toBe(false);
 
       // Eviction bounds tracked principals when capacity exceeded
       for (let i = 0; i < 12; i++) {
-        limiter.consumeQuerySlot(`user-${i}`, "analyst", now + i * 10);
+        await limiter.acquire(`user-${i}`, "analyst");
       }
       expect(limiter.getTrackedPrincipalCount()).toBeLessThanOrEqual(6);
     });
 
     it("enforces rate limiting on failed execute_analytical_sql and verify_query_safety calls", async () => {
-      defaultRateLimiter.reset("analyst@demo.internal");
-      validationRateLimiter.reset("viewer@demo.internal");
+      await defaultRateLimiter.reset("analyst@demo.internal");
+      await validationRateLimiter.reset("viewer@demo.internal");
 
       // Trigger 60 failing queries — they MUST exhaust analyst's 60/min quota
       for (let i = 0; i < 60; i++) {
@@ -460,7 +457,7 @@ describe("Phase 1 Security Hardening & Silent Bug Regression Suite", () => {
       expect(blocked.content[0].text).toContain("RateLimitExceeded");
 
       // Clean up shared singleton state for subsequent tests
-      defaultRateLimiter.reset("analyst@demo.internal");
+      await defaultRateLimiter.reset("analyst@demo.internal");
 
       // Verify verify_query_safety is also throttled (viewer tier = 60/min)
       for (let i = 0; i < 60; i++) {
@@ -475,7 +472,7 @@ describe("Phase 1 Security Hardening & Silent Bug Regression Suite", () => {
       );
       expect(valBlocked.isError).toBe(true);
       expect(valBlocked.content[0].text).toContain("RateLimitExceeded");
-      validationRateLimiter.reset("viewer@demo.internal");
+      await validationRateLimiter.reset("viewer@demo.internal");
     });
   });
 

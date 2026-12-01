@@ -531,6 +531,8 @@ Which roles may read PII is decided by each role's `allow_pii` setting in the po
 
 Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fails closed with `BLOCKED_RATE_LIMIT` [E:CLAIM-044].
 
+**Shared limits across replicas.** By default limits are kept in each process. With `rate_limiting.store: redis` in the policy (or `MCP_SECURE_DB_RATE_LIMIT_STORE=redis`) and `MCP_SECURE_DB_REDIS_URL`, every replica enforces one shared limit: each check is a single atomic Redis script that uses Redis's own clock [E:CLAIM-073]. Principals are hashed (keyed by `MCP_SECURE_DB_REDIS_KEY_SECRET`) before they reach Redis. If Redis is unreachable or slower than `rate_limiting.command_timeout_seconds`, queries are **denied**, the audit entry records `ruleFired: rate_limit_store_unavailable`, `mcp_secure_db_rate_limit_store_errors_total` increases, and `/readyz` returns `503` [E:CLAIM-074]. Selecting Redis without a URL stops the server at startup instead of silently falling back to per-process limits.
+
 ### 8.5 Audit logging
 
 - **In-memory ring buffer** for low-latency inspection (non-durable) [E:CLAIM-027].
@@ -611,6 +613,12 @@ The image is a multi-stage `node:24-slim` build that runs as non-root `appuser` 
 | `MCP_SECURE_DB_API_KEYS` | unset | JSON array of API keys (`token` or 64-hex `tokenSha256`, `principal`, `role`) matched with constant-time SHA-256 [E:CLAIM-053] |
 | `MCP_SECURE_DB_INSECURE_DEMO` | `false` | Allows credential-less callers to act as `public_viewer` outside `NODE_ENV=production`. **Never enable on shared hosts** [E:CLAIM-017] |
 | `MCP_SECURE_DB_AUDIT_PATH` | `./data/audit.jsonl` | Override path for the persistent rotating hash-chained JSONL audit log [E:CLAIM-055] [E:CLAIM-060] |
+| `MCP_SECURE_DB_RATE_LIMIT_STORE` | policy (`memory`) | `memory` or `redis`; overrides `rate_limiting.store` [E:CLAIM-073] |
+| `MCP_SECURE_DB_REDIS_URL` | unset | Redis URL for the shared rate-limit store (`redis://` or `rediss://`); required when the store is `redis` [E:CLAIM-073] |
+| `MCP_SECURE_DB_REDIS_KEY_SECRET` | unset | Secret used to hash principals into Redis keys and trace attributes |
+| `MCP_SECURE_DB_OTEL_ENABLED` | `false` | Export tool-call traces and audit entries over OTLP/HTTP [E:CLAIM-075] [E:CLAIM-076] |
+| `MCP_SECURE_DB_OTEL_INCLUDE_SQL` | `false` | Attach redacted SQL text to trace spans [E:CLAIM-075] |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Standard OpenTelemetry collector endpoint (other `OTEL_*` exporter settings apply too) |
 | `MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS` | `0` | Seconds to keep serving (with `/readyz` at `503`) after a shutdown signal [E:CLAIM-072] |
 | `MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS` | `25` | Seconds to wait for in-flight tool calls before closing [E:CLAIM-072] |
 | `MCP_SECURE_DB_AUDIT_MAX_FILES` | `5` | Rotated audit segments to keep; `0` keeps all [E:CLAIM-068] |
@@ -742,6 +750,8 @@ In HTTP mode, operational endpoints provide liveness, readiness, and zero-depend
 - `GET /healthz` — unauthenticated process liveness (`200 OK`).
 - `GET /readyz` — unauthenticated engine readiness check (`200 OK` when ready, `503 Service Unavailable` when degraded or shutting down; includes SQLite worker pool counts when applicable).
 
+**OpenTelemetry traces and audit export.** With `MCP_SECURE_DB_OTEL_ENABLED=true`, each MCP tool call becomes a `SERVER` span named `tools/call <tool>`, using the OpenTelemetry GenAI/MCP attribute names (`mcp.method.name`, `gen_ai.tool.name`, `gen_ai.operation.name=execute_tool`, `mcp.session.id`, `error.type`) plus `db.system.name` and `db.response.returned_rows` [E:CLAIM-075]. A caller's W3C `traceparent` in `params._meta` continues its trace. Principals appear only as hashes, and SQL text is attached only with `MCP_SECURE_DB_OTEL_INCLUDE_SQL=true`, after redaction. Every signed audit entry is also exported as an OTLP log record carrying `seq`, `prevHash` and `entryHash`, so a SIEM can spot gaps [E:CLAIM-076]. Export is best effort; the local hash-chained file stays the record of truth, and failed exports are counted in `mcp_secure_db_telemetry_export_failures_total`. Those MCP attribute names are still marked "Development" upstream and may change. When telemetry is off, no OpenTelemetry code is loaded.
+
 **Graceful shutdown.** On `SIGTERM` or `SIGINT` the server reports `503` on `/readyz`, waits `MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS` so load balancers stop routing to it, refuses new tool calls with a retryable `ServerShuttingDown` error, waits up to `MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS` for in-flight calls to finish, then closes the HTTP server and the database engine. A second signal exits immediately [E:CLAIM-072].
 - `GET /metrics` — authenticated Prometheus text exposition (`401`/`403` unless caller supplies `admin` credentials, `MCP_SECURE_DB_METRICS_TOKEN`, or explicit `MCP_SECURE_DB_METRICS_PUBLIC=true`), reporting low-cardinality request/block counters, AST & execution latency histograms, worker terminations, and audit chain sequence [E:CLAIM-061].
 
@@ -774,7 +784,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 351 automated tests across 27 test files [E:CLAIM-048]:
+The test suite includes 372 automated tests across 28 test files [E:CLAIM-048]:
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].
@@ -844,7 +854,8 @@ End-to-end latency also includes worker IPC, SQLite execution, result scanning, 
 - **Inference and aggregation on permitted columns:** Statistical or multi-query inference over non-PII columns that a role is allowed to query remains possible.
 - **`node:sqlite` experimental status:** Built-in `node:sqlite` emits an `ExperimentalWarning` in Node.js and may evolve across Node releases.
 - **SQLite worker pool scope:** SQLite runs in a small read-only worker pool (`engine.worker_pool_size` 1–8) [E:CLAIM-063]. For concurrent multi-tenant workloads use the PostgreSQL engine [E:CLAIM-050].
-- **Single-instance rate limits:** Rate limits and row budgets are held in process memory, so they reset on restart and are not shared across replicas [E:CLAIM-044].
+- **Per-process rate limits by default:** Without the Redis store, rate limits and row budgets live in process memory, reset on restart, and are not shared across replicas; use `rate_limiting.store: redis` for multi-replica deployments [E:CLAIM-073].
+- **Row budget overshoot:** The row budget is checked before a query runs and charged afterwards, so a single query can exceed the remaining budget by up to its row cap.
 - **Demo dataset scope:** Default execution runs against 4 seeded in-memory SQLite tables [E:CLAIM-009] and is not evidence of production behavior against external cloud data warehouses.
 - **Static demo tokens:** The `token-*-demo` credentials are for local testing only. Use verified OAuth in any shared deployment [E:CLAIM-013].
 - **In-memory audit buffer durability:** The 100-entry ring buffer is an in-memory debugging cache and is not durable across process restarts [E:CLAIM-027]. A persistent append-only log is written to `data/audit.jsonl` [E:CLAIM-045].
