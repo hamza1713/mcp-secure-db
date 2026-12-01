@@ -27,6 +27,7 @@ const {
   piiAutoTagPatterns,
   roleAllowedTables,
   extraAllowedViews,
+  piiAccessRoles,
   maxPageCount,
   maxAuthorizerOps,
   maxRows,
@@ -43,6 +44,8 @@ if (piiColumnsByTable && typeof piiColumnsByTable === "object") {
 }
 const AUTO_TAG_REGEXES = (piiAutoTagPatterns || []).map((pat) => new RegExp(pat, "i"));
 const EXTRA_VIEWS = (extraAllowedViews || []).map((v) => v.toLowerCase());
+// Roles granted PII access by policy (allow_pii). Never inferred from the role name.
+const PII_ACCESS_ROLES = new Set(Array.isArray(piiAccessRoles) ? piiAccessRoles : ["admin"]);
 
 const openReadOnly = Boolean(sqliteDbPath && !extraSeedSql);
 const db = sqliteDbPath
@@ -247,7 +250,7 @@ db.setAuthorizer((actionCode, arg1, arg2, dbName, _triggerOrView) => {
       return constants.SQLITE_DENY;
     }
 
-    if (activePolicy.role !== "admin" && isPiiColumnForTable(tableName, columnName)) {
+    if (!PII_ACCESS_ROLES.has(activePolicy.role) && isPiiColumnForTable(tableName, columnName)) {
       activePolicy.deniedReason = \`SQLite authorizer denied PII column '\${tableName}.\${columnName}' for role '\${activePolicy.role}'\`;
       return constants.SQLITE_DENY;
     }
@@ -267,7 +270,9 @@ db.setAuthorizer((actionCode, arg1, arg2, dbName, _triggerOrView) => {
 function buildAllowedTableSet(role) {
   const base = roleAllowedTables[role] || [];
   if (role === "unauthenticated") return new Set();
-  return new Set([...base.map((t) => t.toLowerCase()), ...EXTRA_VIEWS]);
+  // A role's own views are already part of roleAllowedTables[role]. EXTRA_VIEWS
+  // (every configured view) only identifies view names; it never grants access.
+  return new Set(base.map((t) => t.toLowerCase()));
 }
 
 function runQuery(sql, role, rowCap, params) {
@@ -285,7 +290,7 @@ function runQuery(sql, role, rowCap, params) {
     const columns = disambiguateColumnNames(rawColumns);
 
     // Additional origin-column check via StatementSync.columns() metadata
-    if (role !== "admin") {
+    if (!PII_ACCESS_ROLES.has(role)) {
       for (const c of colMeta) {
         const originTbl = c.table ? String(c.table).toLowerCase() : "";
         const originCol = c.column ? String(c.column).toLowerCase() : "";

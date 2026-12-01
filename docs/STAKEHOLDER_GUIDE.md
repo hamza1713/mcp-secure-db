@@ -150,7 +150,7 @@ docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 
 | Signal | Detail |
 | :--- | :--- |
-| Automated tests | Full suite passing across 24 files, TypeScript typecheck clean (verified locally on 26 Nov 2026, Node 24.12) [E:CLAIM-048]. Live PostgreSQL integration suite runs in CI (not re-run for this review). |
+| Automated tests | Full suite passing across 25 files, TypeScript typecheck clean (verified locally on 30 Nov 2026, Node 24.12) [E:CLAIM-048]. Live PostgreSQL integration suite runs in CI (not re-run for this review). |
 | Adversarial testing | 32-vector public bypass corpus, 32-vector self red-team, 31 PostgreSQL-specific attacks (`DO $$`, `COPY TO PROGRAM`, data-modifying CTEs…). |
 | Differential testing | 80+ queries run through both the validator and real SQLite to prove they never disagree in an unsafe direction. |
 | Fuzzing | 300 seeded random/mutated queries; anything the validator allows must execute safely. |

@@ -1,7 +1,7 @@
 # Multi-Tenant Zero-Trust Policy Example
 # Demonstrates:
 #   - Configurable read-only SQLite worker pool (worker_pool_size: 2)
-#   - Mandatory tenant isolation for non-admin callers (require_tenant_id: true)
+#   - Mandatory tenant isolation (require_tenant_id: true); admin opts out explicitly via bypass_tenant_requirement
 #   - Unspoofable server-injected `:ctx.tenant_id` template binding (omitted from LLM tool schema)
 #
 # Validate with:
@@ -51,6 +51,8 @@ roles:
       - security_incidents
       - api_keys
     allow_pii: true
+    # Cross-tenant access must be granted explicitly; no role bypasses tenant isolation by name.
+    bypass_tenant_requirement: true
 
 pii:
   columns:

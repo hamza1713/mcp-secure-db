@@ -39,6 +39,11 @@ export const RolePolicySchema = z
       .regex(SAFE_IDENTIFIER_REGEX, "Invalid PostgreSQL role identifier")
       .optional(),
     allow_pii: z.boolean().optional(),
+    /**
+     * Allow this role to query without a verified tenant when
+     * tenant_isolation.require_tenant_id is on. Off for every role by default.
+     */
+    bypass_tenant_requirement: z.boolean().optional(),
     rate_limit: RateLimitPolicySchema.optional(),
   })
   .strict();

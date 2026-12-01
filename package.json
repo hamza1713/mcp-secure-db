@@ -20,7 +20,7 @@
     "showcase": "tsx scripts/security-showcase.ts",
     "claims:lint": "node --experimental-strip-types scripts/claims-lint.ts",
     "deps:verify": "node --experimental-strip-types scripts/verify-deps.ts",
-    "bench": "vitest run tests/benchmark.test.ts",
+    "bench": "tsx bench/run-bench.ts",
     "test:unit": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "pg:up": "docker compose -f docker/docker-compose.postgres.yml up -d --wait",

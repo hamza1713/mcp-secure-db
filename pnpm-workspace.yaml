@@ -2,3 +2,9 @@ allowBuilds:
   esbuild: true
   protobufjs: false
   "@google/genai": false
+
+# Security override: cross-spawn <7.1.0 has a Windows command-injection advisory
+# (GHSA-ghv9-86vm-4v8m), reached through mcp-use. 7.1.2 was reviewed (escaping-only
+# changes, no install scripts, same dependencies). Remove once mcp-use requires >=7.1.0.
+overrides:
+  cross-spawn: 7.1.2

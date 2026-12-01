@@ -506,6 +506,8 @@ flowchart LR
 
 Evidence: [E:CLAIM-020].
 
+Which roles may read PII is decided by each role's `allow_pii` setting in the policy, never by the role's name: an `admin` with `allow_pii: false` is blocked from PII at all three points, and any role with `allow_pii: true` may read it [E:CLAIM-065].
+
 ### 8.4 Rate limiting and budgets
 
 | Role | Queries per minute | Rows per hour |
@@ -522,6 +524,7 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 - **In-memory ring buffer** for low-latency inspection (non-durable) [E:CLAIM-027].
 - **Append-only JSONL file** at `data/audit.jsonl` with sensitive literal redaction (emails, tokens, secrets, IP addresses) [E:CLAIM-045].
 - Recorded statuses include `SUCCESS`, `BLOCKED_AUTH`, `BLOCKED_AUTHORIZER`, `BLOCKED_RESULT_POLICY`, `BLOCKED_RATE_LIMIT`, `TIMEOUT`, and `ERROR`.
+- **Rotation keeps history:** when the active file reaches its size limit it is renamed to `audit.jsonl.seg-<last seq>` and a new file starts with a `ROTATION_ANCHOR` entry linked to the previous segment. The newest `MCP_SECURE_DB_AUDIT_MAX_FILES` rotated segments are kept (0 keeps all), and `--verify-audit --include-rotated` checks every retained segment and the links between them [E:CLAIM-068].
 
 ---
 
@@ -596,6 +599,7 @@ The image is a multi-stage `node:24-slim` build that runs as non-root `appuser` 
 | `MCP_SECURE_DB_API_KEYS` | unset | JSON array of API keys (`token` or 64-hex `tokenSha256`, `principal`, `role`) matched with constant-time SHA-256 [E:CLAIM-053] |
 | `MCP_SECURE_DB_INSECURE_DEMO` | `false` | Allows credential-less callers to act as `public_viewer` outside `NODE_ENV=production`. **Never enable on shared hosts** [E:CLAIM-017] |
 | `MCP_SECURE_DB_AUDIT_PATH` | `./data/audit.jsonl` | Override path for the persistent rotating hash-chained JSONL audit log [E:CLAIM-055] [E:CLAIM-060] |
+| `MCP_SECURE_DB_AUDIT_MAX_FILES` | `5` | Rotated audit segments to keep; `0` keeps all [E:CLAIM-068] |
 | `MCP_SECURE_DB_AUDIT_HMAC_KEY` | unset (`sha256` chain) | Optional secret key upgrading audit log chaining to keyed `HMAC-SHA256` verified by `--verify-audit` [E:CLAIM-060] |
 | `MCP_SECURE_DB_METRICS_TOKEN` | unset | Optional dedicated Bearer token for scraping `GET /metrics` (otherwise requires `admin` RBAC credentials) [E:CLAIM-061] |
 | `MCP_SECURE_DB_METRICS_PUBLIC` | `false` | Opt-in flag allowing unauthenticated `GET /metrics` scrapes inside isolated private networks [E:CLAIM-061] |
@@ -679,6 +683,17 @@ node dist/cli.js --validate-policy --offline --config examples/policies/postgres
 node dist/cli.js --config examples/policies/demo-saas.policy.yaml --transport http --port 8000
 ```
 
+Per-role policy fields:
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `tables` | `[]` | Tables the role may read (default deny) |
+| `views` | `[]` | Views the role may read. A view is readable **only** by the roles that list it [E:CLAIM-066] |
+| `allow_pii` | `true` for `admin`, otherwise `false` | Whether the role may read PII columns [E:CLAIM-065] |
+| `bypass_tenant_requirement` | `false` for every role | Lets the role query without a verified tenant when `tenant_isolation.require_tenant_id` is on. No role, including `admin`, bypasses tenant isolation unless this is set [E:CLAIM-067] |
+| `pg_role` | `mcp_viewer` / `mcp_analyst` / `mcp_admin` | PostgreSQL role used via `SET LOCAL ROLE` |
+| `rate_limit` | see 8.4 | Per-role query and row budgets |
+
 Set `adhoc_sql.enabled: false` in `policy.yaml` to hide `execute_analytical_sql` and `verify_query_safety` and restrict callers exclusively to pre-approved parameterized templates (`examples/policies/postgres-templates-only.policy.yaml`) [E:CLAIM-058]. Plaintext database passwords and `connection_string` keys are rejected by schema validation; reference credentials via `connection_string_env` [E:CLAIM-056].
 
 ### 11.6 IDE integration via `stdio` (Claude Desktop / Cursor)
@@ -717,6 +732,9 @@ In HTTP mode, operational endpoints provide liveness, readiness, and zero-depend
 # Verify SHA-256 or HMAC-SHA256 hash chain of an audit JSONL file (exits 0 intact, 1 tampered)
 node dist/cli.js --verify-audit ./data/audit.jsonl
 
+# Also verify every retained rotated segment and the links between them
+node dist/cli.js --verify-audit --include-rotated ./data/audit.jsonl
+
 # Run the self-contained 6-stage security showcase (no API key or Docker required)
 pnpm run showcase
 ```
@@ -737,7 +755,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 313 automated tests across 24 test files [E:CLAIM-048]:
+The test suite includes 325 automated tests across 25 test files [E:CLAIM-048]:
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].

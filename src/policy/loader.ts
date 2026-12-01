@@ -35,11 +35,22 @@ export interface IntrospectedTable {
   description?: string;
 }
 
+function rolesWhere(
+  roles: Record<string, ResolvedRolePolicy>,
+  predicate: (role: ResolvedRolePolicy) => boolean
+): string[] {
+  return Object.entries(roles)
+    .filter(([, def]) => predicate(def))
+    .map(([name]) => name);
+}
+
 export interface ResolvedRolePolicy {
   tables: readonly string[];
   views: readonly string[];
   pgRole: string;
   allowPii: boolean;
+  /** Explicit opt-out of tenant_isolation.require_tenant_id (never implied by role name). */
+  bypassTenantRequirement: boolean;
   rateLimit: RateLimitTierConfig;
 }
 
@@ -71,7 +82,15 @@ export interface ResolvedPolicy {
   };
   roles: Record<AuthenticatedRole, ResolvedRolePolicy>;
   roleAllowedTables: Record<UserRole, readonly string[]>;
+  /**
+   * Every configured view name. Used only to recognise views (catalog membership,
+   * CTE shadowing, wildcard checks); it never grants read access.
+   */
   extraAllowedViews: string[];
+  /** Roles with `allow_pii: true`. */
+  piiAccessRoles: string[];
+  /** Roles with `bypass_tenant_requirement: true`. */
+  tenantBypassRoles: string[];
   rateLimits: Record<UserRole, RateLimitTierConfig>;
   pii: {
     explicitColumnsByTable: Record<string, Set<string>>;
@@ -117,6 +136,7 @@ export function resolvePolicyObject(
       views: dedupeLower(doc.roles.public_viewer.views),
       pgRole: doc.roles.public_viewer.pg_role ?? DEFAULT_PG_ROLE_MAP.public_viewer,
       allowPii: doc.roles.public_viewer.allow_pii ?? false,
+      bypassTenantRequirement: doc.roles.public_viewer.bypass_tenant_requirement ?? false,
       rateLimit: doc.roles.public_viewer.rate_limit
         ? {
             maxQueriesPerMinute:
@@ -131,6 +151,7 @@ export function resolvePolicyObject(
       views: dedupeLower(doc.roles.analyst.views),
       pgRole: doc.roles.analyst.pg_role ?? DEFAULT_PG_ROLE_MAP.analyst,
       allowPii: doc.roles.analyst.allow_pii ?? false,
+      bypassTenantRequirement: doc.roles.analyst.bypass_tenant_requirement ?? false,
       rateLimit: doc.roles.analyst.rate_limit
         ? {
             maxQueriesPerMinute:
@@ -144,6 +165,7 @@ export function resolvePolicyObject(
       views: dedupeLower(doc.roles.admin.views),
       pgRole: doc.roles.admin.pg_role ?? DEFAULT_PG_ROLE_MAP.admin,
       allowPii: doc.roles.admin.allow_pii ?? true,
+      bypassTenantRequirement: doc.roles.admin.bypass_tenant_requirement ?? false,
       rateLimit: doc.roles.admin.rate_limit
         ? {
             maxQueriesPerMinute:
@@ -208,6 +230,8 @@ export function resolvePolicyObject(
     roles,
     roleAllowedTables,
     extraAllowedViews,
+    piiAccessRoles: rolesWhere(roles, (r) => r.allowPii),
+    tenantBypassRoles: rolesWhere(roles, (r) => r.bypassTenantRequirement),
     rateLimits: {
       unauthenticated: { ...DEFAULT_RATE_LIMITS.unauthenticated },
       public_viewer: roles.public_viewer.rateLimit,
@@ -306,6 +330,7 @@ export function buildDefaultDemoPolicy(
         views: [],
         pgRole: DEFAULT_PG_ROLE_MAP.public_viewer,
         allowPii: false,
+        bypassTenantRequirement: false,
         rateLimit: { ...DEFAULT_RATE_LIMITS.public_viewer },
       },
       analyst: {
@@ -313,6 +338,7 @@ export function buildDefaultDemoPolicy(
         views: [],
         pgRole: DEFAULT_PG_ROLE_MAP.analyst,
         allowPii: false,
+        bypassTenantRequirement: false,
         rateLimit: { ...DEFAULT_RATE_LIMITS.analyst },
       },
       admin: {
@@ -320,6 +346,7 @@ export function buildDefaultDemoPolicy(
         views: [],
         pgRole: DEFAULT_PG_ROLE_MAP.admin,
         allowPii: true,
+        bypassTenantRequirement: false,
         rateLimit: { ...DEFAULT_RATE_LIMITS.admin },
       },
     },
@@ -330,6 +357,8 @@ export function buildDefaultDemoPolicy(
       admin: [...roleTableMap.admin],
     },
     extraAllowedViews: [],
+    piiAccessRoles: ["admin"],
+    tenantBypassRoles: [],
     rateLimits: {
       unauthenticated: { ...DEFAULT_RATE_LIMITS.unauthenticated },
       public_viewer: { ...DEFAULT_RATE_LIMITS.public_viewer },

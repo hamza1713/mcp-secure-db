@@ -108,7 +108,8 @@ describe("Phase 3: Tamper-Evident Audit Chain & Zero-Dependency Observability", 
         status: "SUCCESS",
       });
 
-      const rotatedFile = `${file}.1`;
+      // Rotated segments are named by their last sequence number (seq 3 here)
+      const rotatedFile = `${file}.seg-000000000003`;
       expect(fs.existsSync(rotatedFile)).toBe(true);
 
       const priorReport = verifyAuditLogFile(rotatedFile, { hmacKey: "" });

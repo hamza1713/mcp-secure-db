@@ -164,39 +164,38 @@ function getActiveAllowedSets(): Record<UserRole, Set<string>> {
   return cachedActiveSets;
 }
 
+/**
+ * Tables and views a role may read. A role's own views are part of its entry in
+ * `roleTableMap`; the global list of configured views is never merged in, so a
+ * view granted to one role is not readable by any other role.
+ */
 export function getAllowedTablesFromMap(
   role: UserRole,
-  roleTableMap: Record<UserRole, readonly string[]>,
-  extraAllowedViews: readonly string[] = []
+  roleTableMap: Record<UserRole, readonly string[]>
 ): Set<string> {
-  if (role === "unauthenticated") {
+  if (role === "unauthenticated" || !Object.hasOwn(roleTableMap, role)) {
     return new Set<string>();
   }
-  const base = roleTableMap[role] ?? [];
-  const result = new Set<string>(base.map((t) => t.toLowerCase()));
-  for (const view of extraAllowedViews) {
-    result.add(view.toLowerCase());
-  }
-  return result;
+  return new Set<string>(roleTableMap[role].map((t) => t.toLowerCase()));
 }
 
-export function getAllowedTablesForRole(
-  role: UserRole,
-  extraAllowedViews: readonly string[] = []
-): Set<string> {
+export function getAllowedTablesForRole(role: UserRole): Set<string> {
   if (role === "unauthenticated") {
     return new Set<string>();
   }
   const sets = getActiveAllowedSets();
-  const baseSet = sets[role] ?? sets.unauthenticated;
-  if (extraAllowedViews.length === 0) {
-    return new Set<string>(baseSet);
-  }
-  const result = new Set<string>(baseSet);
-  for (const view of extraAllowedViews) {
-    result.add(view.toLowerCase());
-  }
-  return result;
+  return new Set<string>(sets[role] ?? sets.unauthenticated);
+}
+
+/** Roles that may read PII when no policy says otherwise (legacy demo behaviour). */
+export const DEFAULT_PII_ACCESS_ROLES: readonly string[] = ["admin"];
+
+/** True when `role` is explicitly granted PII access (`allow_pii: true`). */
+export function roleHasPiiAccess(
+  role: UserRole,
+  piiAccessRoles: readonly string[] = DEFAULT_PII_ACCESS_ROLES
+): boolean {
+  return role !== "unauthenticated" && piiAccessRoles.includes(role);
 }
 
 /**
