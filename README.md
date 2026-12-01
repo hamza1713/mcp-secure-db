@@ -43,6 +43,10 @@ The OWASP MCP Top 10 lists command injection, prompt injection through contextua
 - **Zero LLM calls in the safety path.** Validation is plain code: predictable, fast and not injectable [E:CLAIM-003].
 - **Every call is recorded.** A tamper-evident, hash-chained audit log you can verify from the CLI [E:CLAIM-060].
 - **Works with your database.** SQLite out of the box, PostgreSQL with read-only transactions and least-privilege roles [E:CLAIM-043] [E:CLAIM-050].
+- **Agents are separate identities.** An AI agent acting for a person is identified from the verified token and gets only the overlap of that person's role and its own policy entry; undeclared agents are refused [E:CLAIM-081] [E:CLAIM-082].
+- **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, with a time-limited, audited break-glass for emergencies [E:CLAIM-086] [E:CLAIM-088].
+- **Mask instead of block.** Opt-in masking or tokenization of PII columns, and aggregate-only access that withholds groups below a minimum size [E:CLAIM-090] [E:CLAIM-091].
+- **Planted instructions are flagged.** Returned data is scanned for prompt injection and wrapped in per-response boundary markers [E:CLAIM-092].
 - **Runs as several copies.** Rate limits can be shared through Redis and block queries if Redis is unreachable; tool calls and audit entries export over OpenTelemetry [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
 
 ## How it works
@@ -125,7 +129,7 @@ pnpm dev           # start the server locally (copy .env.example to .env first)
 
 Every claim in this README is tagged with an evidence ID that maps to a test, file or benchmark in the [claims ledger](docs/CLAIMS.md). A claims linter fails CI if a number or claim has no supported evidence [E:CLAIM-037].
 
-- **Test suite:** 373 automated tests across 28 test files [E:CLAIM-048], plus live Redis and Keycloak tests in CI [E:CLAIM-073] [E:CLAIM-077]
+- **Test suite:** 547 automated tests across 35 test files [E:CLAIM-048], plus live Redis and Keycloak tests in CI [E:CLAIM-073] [E:CLAIM-077]
 - **Load testing:** k6 scenarios against two replicas behind a load balancer, with results and sizing notes in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) [E:CLAIM-078]
 - **Bypass corpus:** 32 categorized attack vectors [E:CLAIM-039]
 - **Differential testing:** the validator and the real SQLite engine are checked against each other for disagreements [E:CLAIM-040]

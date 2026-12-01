@@ -1,0 +1,71 @@
+# Agents acting for users, on the built-in SaaS demo SQLite database.
+#
+# An agent is an OAuth client that calls the gateway for a signed-in user,
+# usually with a token obtained by OAuth token exchange (RFC 8693). The gateway
+# reads the agent from verified token claims (`act`, then `azp`, then
+# `client_id`) and gives the call the intersection of the user's role and the
+# agent's entry below. An agent can only narrow what its user may do.
+#
+# Per agent (all optional):
+#   roles                       user roles the agent may act for (default: all)
+#   max_role                    ceiling: never more than this role's grants
+#   tables                      ceiling on tables and views
+#   tools                       tools the agent may call (whoami is always allowed)
+#   allow_pii / can_read_audit / bypass_tenant_requirement
+#                               only if both the user's role and the agent allow it
+#   rate_limit / validation_rate_limit
+#                               budget per (user, agent); the user's own budget
+#                               applies as well, so extra agents add no quota
+#   allow_standalone + standalone_role
+#                               accept tokens with no human user behind them
+#   pg_role_for                 PostgreSQL role per user role, so the database
+#                               enforces the agent's ceiling too
+#
+# Once `agents` is non-empty, an agent not listed here is denied unless
+# agent_identity.unknown is set to as_user.
+#
+# Validate with:
+#   node dist/cli.js --validate-policy --config examples/policies/agents.policy.yaml
+version: 1
+
+engine:
+  type: sqlite
+  statement_timeout_ms: 5000
+
+adhoc_sql:
+  enabled: true
+  allowed_roles: [analyst, admin]
+
+roles:
+  public_viewer:
+    tables: [customers]
+  analyst:
+    tables: [customers, api_usage]
+  admin:
+    tables: [customers, api_usage, security_incidents, api_keys]
+
+agent_identity:
+  claim_order: [act, azp, client_id]
+  unknown: deny
+  max_act_depth: 4
+  # The user's own apps: tokens from these clients act as the user, not an agent.
+  direct_clients: [analytics-console]
+
+agents:
+  # A chat assistant: reads customers only, never raw PII, with its own budget.
+  claude-desktop:
+    roles: [analyst, admin]
+    tables: [customers]
+    rate_limit:
+      max_queries_per_minute: 20
+      max_rows_per_hour: 5000
+
+  # A coding agent that may browse the schema but not run SQL.
+  ide-agent:
+    tools: [list_tables, describe_table]
+
+  # A nightly job with no user behind its token.
+  nightly-report:
+    roles: [public_viewer]
+    allow_standalone: true
+    standalone_role: public_viewer

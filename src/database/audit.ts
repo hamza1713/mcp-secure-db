@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { AuditLogEntry, UserRole } from "../types.js";
+import { GRANT_KEY_SEPARATOR, baseRoleOf } from "../security/identity.js";
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB rotation threshold
 const DEFAULT_MAX_ROTATED_FILES = 5;
@@ -647,6 +648,14 @@ export class AuditLogger {
     >
   ): AuditLogEntry {
     this.ensureChainInitialized();
+    // Records carry the base role only; an internal grant key never reaches the
+    // log. Its agent part becomes `agentId` when the caller did not set one.
+    const sep = entry.role.indexOf(GRANT_KEY_SEPARATOR);
+    entry = {
+      ...entry,
+      role: baseRoleOf(entry.role),
+      ...(sep !== -1 && !entry.agentId ? { agentId: entry.role.slice(sep + 1) } : {}),
+    };
 
     const redactedQuery = redactSensitiveLiterals(entry.query);
     const redactedReason =

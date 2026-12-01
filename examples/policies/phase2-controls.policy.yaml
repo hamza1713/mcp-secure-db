@@ -1,0 +1,72 @@
+# Phase 2 controls on the built-in SaaS demo SQLite database:
+# approvals and break-glass, PII masking, minimum group size, and
+# prompt-injection scanning. Every section is optional and off unless set.
+#
+# Validate with:
+#   node dist/cli.js --validate-policy --config examples/policies/phase2-controls.policy.yaml
+#
+# tokenize needs MCP_SECURE_DB_TOKENIZE_KEY (at least 32 bytes, hex or text).
+version: 1
+
+engine:
+  type: sqlite
+
+adhoc_sql:
+  enabled: true
+  allowed_roles: [analyst, admin, support]
+
+roles:
+  public_viewer:
+    tables: [customers]
+  # Sees customer contacts masked, never raw.
+  support:
+    tables: [customers]
+    pii_mode: transform
+  # Usage data only as aggregates over at least min_group_size customers.
+  analyst:
+    tables: [customers, api_usage]
+    aggregate_only: true
+  admin:
+    tables: [customers, api_usage, security_incidents, api_keys]
+    can_approve: true
+    can_break_glass: true
+
+pii:
+  columns:
+    customers: [billing_email, stripe_customer_id]
+  transforms:
+    customers.billing_email: email          # a***@acme.example.com
+    customers.stripe_customer_id: tokenize  # tok_... (stable per tenant)
+
+aggregates:
+  min_group_size: 3
+  tables:
+    customers: { entity_key: id }
+    api_usage: { entity_key: customer_id }
+
+approvals:
+  ttl_seconds: 900
+  # Approvals must come from people's own app, never an agent, after a recent sign-in.
+  approver_clients: [analytics-console]
+  max_auth_age_seconds: 600
+  rules:
+    - name: secrets_need_second_person
+      level: second_person
+      when: { tables: [api_keys] }
+    - name: agents_reading_incidents
+      level: user_step_up
+      when: { tables: [security_incidents], agents: ["*"] }
+    - name: big_pulls_after_hours
+      level: confirm
+      when:
+        row_limit_above: 500
+        outside_hours: { start: "08:00", end: "18:00", timezone: "Europe/London" }
+
+break_glass:
+  enabled: true
+  max_ttl_seconds: 3600
+  min_reason_length: 15
+
+injection_scan:
+  mode: redact          # off | flag (default) | redact | block
+  boundary_markers: true

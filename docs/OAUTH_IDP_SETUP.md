@@ -46,6 +46,28 @@ docker run -d --name keycloak -p 127.0.0.1:58080:8080 \
 KEYCLOAK_URL=http://localhost:58080 PG_TEST_URL=... pnpm run test:integration
 ```
 
+### Agents through token exchange (Keycloak 26)
+
+The test realm also sets up agents acting for a person, using Keycloak's standard token exchange (RFC 8693):
+
+- **Roles come from the person.** User `alice` holds the realm role `db-analysts`. The `mcp-console` and `mcp-agent` clients emit the user's realm roles in a `roles` claim (a *User Realm Role* mapper), not a hardcoded claim, so an exchanged token carries the person's roles and never the agent client's.
+- **The person's own app** is `mcp-console`. Its token also lists `mcp-agent` in its audience, which Keycloak requires before that client may exchange it.
+- **The agent** is `mcp-agent`, a confidential client with *Standard token exchange* enabled. After an exchange, the token's `sub` is the person and `azp` is `mcp-agent`; the gateway reads the agent from `azp`.
+
+Policy for this setup:
+
+```yaml
+agent_identity:
+  direct_clients: [mcp-console]   # the person's own app, not an agent
+agents:
+  mcp-agent:
+    tables: [customers]           # narrower than the person's analyst role
+```
+
+Keycloak's standard token exchange does not add an `act` claim, so the gateway reads the agent from `azp` there. Providers that do emit `act` (nested for multi-hop delegation) are handled too; that path is covered by locally signed tokens in `tests/phase2-m1-agent-identity.test.ts` [E:CLAIM-082]. The live exchange runs in `tests/integration/oauth-token-exchange.test.ts`.
+
+---
+
 ## Okta (not yet verified)
 
 Use a **custom authorization server** (the org authorization server's access tokens cannot be validated by third parties).

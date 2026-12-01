@@ -1,7 +1,12 @@
 import pkg from "node-sql-parser";
 const { Parser } = pkg;
-import { TableMetadata, UserRole, ValidationResult } from "../types.js";
+import { TableMetadata, TransformedOutput, UserRole, ValidationResult } from "../types.js";
 import { TABLE_METADATA } from "../database/seed.js";
+import {
+  AGGREGATE_ONLY_ERROR_PREFIX,
+  ALLOWED_GROUP_AGGREGATES,
+  GROUP_SIZE_COLUMN,
+} from "./group-size.js";
 import {
   ALLOWED_FUNCTIONS,
   ALLOWED_FUNCTIONS_POSTGRES,
@@ -44,6 +49,14 @@ export interface SQLValidatorOptions {
    * legacy demo behaviour, where only `admin` may read PII.
    */
   piiAccessRoles?: readonly string[];
+  /** Roles/grants that get pii.transforms columns masked instead of blocked. */
+  piiTransformRoles?: readonly string[];
+  /** table -> column -> transform kind (lowercase). */
+  piiTransforms?: Record<string, Record<string, TransformedOutput["kind"]>>;
+  /** Roles/grants limited to k-thresholded aggregates on protected tables. */
+  aggregateOnlyRoles?: readonly string[];
+  /** Protected table -> entity key column (lowercase). */
+  groupProtectedTables?: Record<string, string>;
 }
 
 interface ValidationState {
@@ -54,6 +67,8 @@ interface ValidationState {
   functionsUsed: Set<string>;
   cteCount: number;
   compoundCount: number;
+  /** Masked PII outputs with their 1-based projection position. */
+  transformed: Array<TransformedOutput & { position: number }>;
 }
 
 export class SQLValidator {
@@ -76,6 +91,8 @@ export class SQLValidator {
   private piiColumns: Set<string>;
   private piiColumnsByTable?: Record<string, Set<string>>;
   private readonly piiAccessRoles: readonly string[];
+  private readonly piiTransformRoles: ReadonlySet<string>;
+  private readonly piiTransforms: Record<string, Record<string, TransformedOutput["kind"]>>;
 
   constructor(options: SQLValidatorOptions = {}) {
     this.parser = new Parser();
@@ -106,6 +123,111 @@ export class SQLValidator {
     this.piiColumns = options.piiColumns ?? PII_COLUMNS;
     this.piiColumnsByTable = options.piiColumnsByTable;
     this.piiAccessRoles = options.piiAccessRoles ?? DEFAULT_PII_ACCESS_ROLES;
+    this.piiTransformRoles = new Set(options.piiTransformRoles ?? []);
+    this.piiTransforms = options.piiTransforms ?? {};
+    this.aggregateOnlyRoles = new Set(options.aggregateOnlyRoles ?? []);
+    this.groupProtectedTables = options.groupProtectedTables ?? {};
+  }
+
+  private readonly aggregateOnlyRoles: ReadonlySet<string>;
+  private readonly groupProtectedTables: Record<string, string>;
+
+  /** Base-table names referenced in FROM clauses anywhere in the tree (with repeats). */
+  private collectFromTables(node: any, out: string[] = []): string[] {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const n of node) this.collectFromTables(n, out);
+      return out;
+    }
+    if (Array.isArray(node.from)) {
+      for (const item of node.from) {
+        if (item?.table && !item.expr) out.push(String(item.table).toLowerCase());
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (value && typeof value === "object") this.collectFromTables(value, out);
+    }
+    return out;
+  }
+
+  /** True when every column reference sits inside an allowed, non-window aggregate. */
+  private onlyAggregated(node: any): boolean {
+    if (!node || typeof node !== "object") return true;
+    if (Array.isArray(node)) return node.every((n) => this.onlyAggregated(n));
+    if (node.ast || node.type === "select") return false;
+    if (node.type === "aggr_func") {
+      if (node.over) return false;
+      return ALLOWED_GROUP_AGGREGATES.has(String(node.name ?? "").toLowerCase());
+    }
+    if (node.type === "function" && node.over) return false;
+    if (node.type === "column_ref" || node.type === "star") return false;
+    return Object.values(node).every((v) => this.onlyAggregated(v));
+  }
+
+  /**
+   * For aggregate-only roles reading a protected table: refuses row-level
+   * output and appends COUNT(DISTINCT <alias>.<entity_key>) so the engine can
+   * drop small groups. Returns the hidden column name, or undefined.
+   */
+  private applyGroupSize(ast: any, state: ValidationState): string | undefined {
+    if (!this.aggregateOnlyRoles.has(state.role)) return undefined;
+    const used = [...state.tablesAccessed].filter((t) => this.groupProtectedTables[t]);
+    if (used.length === 0) return undefined;
+    const refuse = (why: string) => {
+      throw new Error(`${AGGREGATE_ONLY_ERROR_PREFIX} ${used.join(", ")}: ${why}`);
+    };
+    if (ast._next) refuse("UNION, INTERSECT and EXCEPT are not allowed.");
+    const topLevel: Array<{ alias: string; table: string }> = [];
+    for (const item of Array.isArray(ast.from) ? ast.from : []) {
+      if (item?.table && !item.expr) {
+        const table = String(item.table).toLowerCase();
+        if (this.groupProtectedTables[table]) {
+          topLevel.push({ alias: String(item.as || item.table), table });
+        }
+      }
+    }
+    const everywhere = this.collectFromTables(ast).filter((t) => this.groupProtectedTables[t]);
+    if (everywhere.length !== topLevel.length) {
+      refuse("protected tables may only appear in the outer FROM clause, not in CTEs or subqueries.");
+    }
+    if (topLevel.length !== 1) refuse("join at most one protected table per query.");
+    if (!Array.isArray(ast.columns) || ast.columns.length === 0) refuse("list the aggregates to return.");
+    const groupItems: any[] = Array.isArray(ast.groupby)
+      ? ast.groupby
+      : Array.isArray(ast.groupby?.columns)
+        ? ast.groupby.columns
+        : ast.groupby
+          ? [ast.groupby]
+          : [];
+    const groupKeys = new Set(groupItems.map((g) => JSON.stringify(g)));
+    for (const col of ast.columns) {
+      if (typeof col?.as === "string" && col.as.toLowerCase() === GROUP_SIZE_COLUMN) {
+        refuse(`'${GROUP_SIZE_COLUMN}' is a reserved output name.`);
+      }
+      const expr = col?.expr;
+      if (!expr) refuse("SELECT * is not allowed.");
+      if (groupKeys.has(JSON.stringify(expr))) continue;
+      if (!this.onlyAggregated(expr)) {
+        refuse(
+          "return only GROUP BY columns and aggregates (COUNT, SUM, AVG, MIN, MAX); row-level values, window functions and value-collecting aggregates are not allowed."
+        );
+      }
+    }
+    const rel = topLevel[0];
+    ast.columns.push({
+      expr: {
+        type: "aggr_func",
+        name: "COUNT",
+        args: {
+          distinct: "DISTINCT",
+          expr: { type: "column_ref", table: rel.alias, column: this.groupProtectedTables[rel.table], collate: null },
+          orderby: null,
+        },
+        over: null,
+      },
+      as: GROUP_SIZE_COLUMN,
+    });
+    return GROUP_SIZE_COLUMN;
   }
 
   /**
@@ -437,11 +559,15 @@ export class SQLValidator {
       functionsUsed: new Set<string>(),
       cteCount: 0,
       compoundCount: 0,
+      transformed: [],
     };
 
+    let groupSizeColumn: string | undefined;
     try {
       this.checkAstDepth(ast, 0);
       this.validateSelectNode(ast, state, new Set<string>(), 0);
+      this.checkTransformedOutputUse(ast, state);
+      groupSizeColumn = this.applyGroupSize(ast, state);
     } catch (err: any) {
       return {
         valid: false,
@@ -502,7 +628,138 @@ export class SQLValidator {
       columnsAccessed: [...state.columnsAccessed],
       functionsUsed: [...state.functionsUsed],
       limitInjected: limitApplied,
+      ...(state.transformed.length > 0
+        ? {
+            transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o),
+          }
+        : {}),
+      orderedOutput: Array.isArray(ast.orderby) && ast.orderby.length > 0,
+      ...(groupSizeColumn ? { groupSizeColumn } : {}),
     };
+  }
+
+  /**
+   * A top-level SELECT-list item that is a plain reference to a PII column
+   * listed under pii.transforms, for a role with pii_mode: transform. Such a
+   * column is returned masked; anywhere else it is still refused.
+   */
+  private tryTransformProjection(
+    col: any,
+    position: number,
+    selectNode: any,
+    state: ValidationState,
+    activeCtes: Set<string>
+  ): boolean {
+    if (!this.piiTransformRoles.has(state.role)) return false;
+    if (roleHasPiiAccess(state.role, this.piiAccessRoles)) return false;
+    const expr = col?.expr;
+    if (!expr || expr.type !== "column_ref") return false;
+    const colName = this.extractColumnName(expr.column).toLowerCase();
+    if (!colName || colName === "*") return false;
+
+    const relations: Array<{ alias: string; table?: string }> = [];
+    for (const item of Array.isArray(selectNode.from) ? selectNode.from : []) {
+      if (item?.table && !item.expr) {
+        const table = String(item.table).toLowerCase();
+        const alias = String(item.as || item.table).toLowerCase();
+        relations.push({ alias, table: activeCtes.has(table) ? undefined : table });
+      } else {
+        relations.push({ alias: String(item?.as || "").toLowerCase() });
+      }
+    }
+
+    const qualifier = expr.table ? String(expr.table).toLowerCase() : "";
+    let candidates: string[];
+    if (qualifier) {
+      const rel = relations.find((r) => r.alias === qualifier);
+      if (!rel?.table) return false;
+      candidates = [rel.table];
+    } else {
+      candidates = relations
+        .map((r) => r.table)
+        .filter((t): t is string => !!t && !!this.piiTransforms[t]?.[colName]);
+    }
+    if (candidates.length !== 1) return false;
+    const table = candidates[0];
+    const kind = this.piiTransforms[table]?.[colName];
+    if (!kind) return false;
+    if (!state.allowedTables.has(table)) return false;
+    const isPii = this.piiColumns.has(colName) || !!this.piiColumnsByTable?.[table]?.has(colName);
+    if (!isPii) return false;
+
+    state.columnsAccessed.add(colName);
+    state.transformed.push({
+      output: typeof col.as === "string" && col.as ? col.as : colName,
+      table,
+      column: colName,
+      kind,
+      position,
+    });
+    return true;
+  }
+
+  /**
+   * Masked columns may only be selected. Refuses UNION, DISTINCT and OFFSET
+   * with masked output, and any use of a masked column's output name or
+   * position elsewhere (SQLite resolves select aliases in WHERE, GROUP BY,
+   * HAVING and ORDER BY), which would filter, sort or compare raw values.
+   */
+  private checkTransformedOutputUse(ast: any, state: ValidationState): void {
+    if (state.transformed.length === 0) return;
+    const names = state.transformed.map((t) => t.output).join(", ");
+    if (ast._next) {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with UNION, INTERSECT or EXCEPT.`);
+    }
+    if (ast.distinct) {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with DISTINCT.`);
+    }
+    if (Array.isArray(ast.limit?.value) && ast.limit.value.length > 1) {
+      throw new Error(`Masked PII columns (${names}) cannot be combined with OFFSET.`);
+    }
+    const outputs = new Set(state.transformed.map((t) => t.output.toLowerCase()));
+    const positions = new Set(state.transformed.map((t) => t.position));
+    const refuse = (what: string) => {
+      throw new Error(
+        `Masked PII column ${what} can only be selected; it cannot be used to filter, join, group or sort.`
+      );
+    };
+    const walk = (node: any): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(walk);
+        return;
+      }
+      if (node.type === "column_ref" && !node.table) {
+        const name = this.extractColumnName(node.column).toLowerCase();
+        if (outputs.has(name)) refuse(`'${name}'`);
+      }
+      for (const value of Object.values(node)) walk(value);
+    };
+    const positional = (items: any[]) => {
+      for (const item of items) {
+        const e = item?.expr ?? item;
+        if (e?.type === "number" && positions.has(Number(e.value))) refuse(`at position ${e.value}`);
+      }
+    };
+    const groupItems = Array.isArray(ast.groupby)
+      ? ast.groupby
+      : Array.isArray(ast.groupby?.columns)
+        ? ast.groupby.columns
+        : ast.groupby
+          ? [ast.groupby]
+          : [];
+    positional(groupItems);
+    if (Array.isArray(ast.orderby)) positional(ast.orderby);
+    walk(ast.where);
+    walk(groupItems);
+    walk(ast.having);
+    walk(ast.orderby);
+    walk(ast.window);
+    walk(ast.qualify);
+    for (const item of Array.isArray(ast.from) ? ast.from : []) {
+      walk(item?.on);
+      walk(item?.using);
+    }
   }
 
   private validateNonNegativeIntLiteral(node: any, label: string): number {
@@ -825,7 +1082,8 @@ export class SQLValidator {
     if (selectNode.columns === "*") {
       hasWildcard = true;
     } else if (Array.isArray(selectNode.columns)) {
-      for (const col of selectNode.columns) {
+      for (let colIdx = 0; colIdx < selectNode.columns.length; colIdx++) {
+        const col = selectNode.columns[colIdx];
         if (!col?.expr) continue;
         if (
           col.expr.type === "column_ref" &&
@@ -834,6 +1092,11 @@ export class SQLValidator {
           hasWildcard = true;
         } else if (col.expr.type === "star") {
           hasWildcard = true;
+        } else if (
+          nestingLevel === 0 &&
+          this.tryTransformProjection(col, colIdx + 1, selectNode, state, activeCtes)
+        ) {
+          // Masked PII output: allowed here only, checked again after the walk.
         } else {
           this.validateExpression(col.expr, state, activeCtes, nestingLevel);
         }

@@ -9,6 +9,9 @@ export const BUILTIN_TOOL_NAMES = new Set([
   "get_security_audit_log",
 ]);
 
+export const PII_TRANSFORM_KINDS = ["email", "last4", "redact", "tokenize"] as const;
+export type PiiTransformKind = (typeof PII_TRANSFORM_KINDS)[number];
+
 export const DEFAULT_PII_AUTO_TAG_PATTERNS: readonly string[] = [
   "(?:^|_)(?:email|e_mail|ssn|social_security|password|passwd|pwd|secret|token|api_key|private_key|salary|compensation|dob|date_of_birth|credit_card|card_number|iban|client_ip|ip_address|stripe_customer_id)(?:$|_)",
 ];
@@ -68,6 +71,181 @@ export const RolePolicySchema = z
     rate_limit: RateLimitPolicySchema.optional(),
     /** Budget for verify_query_safety dry runs. */
     validation_rate_limit: RateLimitPolicySchema.optional(),
+    /**
+     * PII without allow_pii: "block" (default) rejects PII columns; "transform"
+     * returns columns listed under pii.transforms masked or tokenized instead.
+     */
+    pii_mode: z.enum(["block", "transform"]).optional(),
+    /**
+     * Read aggregates.tables only through aggregate queries whose groups each
+     * cover at least aggregates.min_group_size distinct entities. Default false.
+     */
+    aggregate_only: z.boolean().optional(),
+    /** May approve other people's queries (second_person approvals). Default false. */
+    can_approve: z.boolean().optional(),
+    /** May switch on break-glass for their own direct queries. Default false. */
+    can_break_glass: z.boolean().optional(),
+  })
+  .strict();
+
+export const APPROVAL_LEVELS = ["confirm", "user_step_up", "second_person"] as const;
+export type ApprovalLevel = (typeof APPROVAL_LEVELS)[number];
+const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+const CLOCK_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export const ApprovalRuleSchema = z
+  .object({
+    name: z.string().regex(/^[a-z][a-z0-9_]{1,63}$/, "Rule names must be lowercase snake_case"),
+    level: z.enum(APPROVAL_LEVELS),
+    /** Every condition given must hold; a rule with no conditions matches every query. */
+    when: z
+      .object({
+        /** The query reads any of these tables or views. */
+        tables: z
+          .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"))
+          .min(1)
+          .optional(),
+        /** The caller is one of these agents ("*" = any agent). */
+        agents: z.array(z.string().min(1).max(64)).min(1).optional(),
+        /** The caller's base role is one of these. */
+        roles: z.array(RoleNameSchema).min(1).optional(),
+        /** The query may return more rows than this (its effective LIMIT). */
+        row_limit_above: z.number().int().min(0).optional(),
+        /** The query reads raw PII columns. */
+        pii: z.boolean().optional(),
+        /** Outside this weekly window (local time in `timezone`). */
+        outside_hours: z
+          .object({
+            start: z.string().regex(CLOCK_REGEX, "Use HH:MM"),
+            end: z.string().regex(CLOCK_REGEX, "Use HH:MM"),
+            timezone: z.string().min(1).max(64).default("UTC"),
+            days: z.array(z.enum(WEEKDAYS)).min(1).default(["mon", "tue", "wed", "thu", "fri"]),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .default({}),
+  })
+  .strict();
+
+export const ApprovalsPolicySchema = z
+  .object({
+    rules: z.array(ApprovalRuleSchema).max(50).default([]),
+    /** How long a request waits for a decision, and an approval stays usable. */
+    ttl_seconds: z.number().int().min(30).max(86400).default(900),
+    /** OAuth clients approvers must use (their own app, never an agent). Empty: any direct client. */
+    approver_clients: z.array(z.string().min(1).max(64)).max(32).default([]),
+    /** An OAuth approver must have signed in within this many seconds (token auth_time). */
+    max_auth_age_seconds: z.number().int().min(30).max(86400).default(600),
+    /** Let API-key and stdio callers approve (no fresh-login check is possible). Default false. */
+    allow_non_oauth_approvers: z.boolean().default(false),
+  })
+  .strict();
+
+export const BreakGlassPolicySchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    max_ttl_seconds: z.number().int().min(60).max(86400).default(3600),
+    min_reason_length: z.number().int().min(1).max(500).default(15),
+  })
+  .strict();
+
+/**
+ * Agent ids are OAuth client ids. They become part of internal grant keys
+ * (`role~agent`), so `~` and anything outside this set is rejected.
+ */
+export const AGENT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/;
+export const MAX_POLICY_AGENTS = 64;
+export const AGENT_CLAIM_SOURCES = ["act", "azp", "client_id"] as const;
+
+const AgentIdSchema = z
+  .string()
+  .regex(AGENT_ID_REGEX, "Agent ids must match ^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$");
+
+export const AgentPolicySchema = z
+  .object({
+    /** User roles this agent may act for. Absent: every role. */
+    roles: z.array(RoleNameSchema).min(1).optional(),
+    /** Ceiling: the agent never gets more than this role's grants. */
+    max_role: RoleNameSchema.optional(),
+    /** Ceiling on tables and views, intersected with the user's role. */
+    tables: z
+      .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"))
+      .optional(),
+    /** Tools the agent may call (intersected with the user's role). Absent: all. */
+    tools: z.array(z.string().regex(SAFE_TOOL_NAME_REGEX, "Invalid tool name")).optional(),
+    /** Raw PII only if both the user's role and this flag allow it. Default false. */
+    allow_pii: z.boolean().default(false),
+    /** Masked/tokenized PII only if both the user's role and this setting allow it. Default block. */
+    pii_mode: z.enum(["block", "transform"]).default("block"),
+    /** Aggregate-only access to aggregates.tables, whatever the user's role allows. Default false. */
+    aggregate_only: z.boolean().default(false),
+    /** Audit-log access only if both the user's role and this flag allow it. Default false. */
+    can_read_audit: z.boolean().default(false),
+    /** Tenant bypass only if both the user's role and this flag allow it. Default false. */
+    bypass_tenant_requirement: z.boolean().default(false),
+    /** Budget per (user, agent); the user's own budget still applies. */
+    rate_limit: RateLimitPolicySchema.optional(),
+    validation_rate_limit: RateLimitPolicySchema.optional(),
+    /** Accept tokens with no human user behind them (client credentials). Default false. */
+    allow_standalone: z.boolean().default(false),
+    /** Role to use for standalone tokens (required when allow_standalone is true). */
+    standalone_role: RoleNameSchema.optional(),
+    /** Explicit PostgreSQL role per user role, so the database enforces the agent ceiling too. */
+    pg_role_for: z
+      .record(
+        RoleNameSchema,
+        z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid PostgreSQL role identifier")
+      )
+      .optional(),
+  })
+  .strict();
+
+export const AgentIdentityPolicySchema = z
+  .object({
+    /** Where to read the agent from, first match wins. */
+    claim_order: z
+      .array(z.enum(AGENT_CLAIM_SOURCES))
+      .min(1)
+      .default(["act", "azp", "client_id"]),
+    /** What to do with an agent not listed under `agents`. */
+    unknown: z.enum(["deny", "as_user"]).optional(),
+    /** Longest accepted delegation chain (nested `act` claims). */
+    max_act_depth: z.number().int().min(1).max(8).default(4),
+    /** OAuth clients that are the user's own app, not an agent (e.g. a web console). */
+    direct_clients: z.array(AgentIdSchema).max(64).default([]),
+  })
+  .strict();
+
+export const AggregatesPolicySchema = z
+  .object({
+    /** Smallest number of distinct entities a returned group may describe. */
+    min_group_size: z.number().int().min(2).max(10000).default(10),
+    /** Tables that describe people or other entities, and the column naming the entity. */
+    tables: z
+      .record(
+        z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"),
+        z
+          .object({
+            entity_key: z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid column identifier"),
+          })
+          .strict()
+      )
+      .default({}),
+  })
+  .strict();
+
+export const InjectionScanPolicySchema = z
+  .object({
+    /**
+     * What to do when returned data looks like a prompt injection:
+     * flag (default: return it, annotated), redact (replace the cell),
+     * block (refuse the whole result), off.
+     */
+    mode: z.enum(["off", "flag", "redact", "block"]).default("flag"),
+    /** Wrap rows in per-response random markers. Default true. */
+    boundary_markers: z.boolean().default(true),
   })
   .strict();
 
@@ -222,6 +400,17 @@ export const PiiPolicySchema = z
       .max(20)
       .default([...DEFAULT_PII_AUTO_TAG_PATTERNS]),
     extra_sensitive_substrings: z.array(z.string().min(6).max(128)).max(100).default([]),
+    /**
+     * Opt-in masking per column ("table.column"): email (a***@domain), last4
+     * (****1234), redact ([REDACTED]) or tokenize (stable keyed token per tenant).
+     * Applies only to roles/agents with pii_mode: transform.
+     */
+    transforms: z
+      .record(
+        z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*$/, "Use table.column"),
+        z.enum(PII_TRANSFORM_KINDS)
+      )
+      .default({}),
   })
   .strict();
 
@@ -266,8 +455,21 @@ export const PolicyFileSchema = z
       columns: {},
       auto_tag_patterns: [...DEFAULT_PII_AUTO_TAG_PATTERNS],
       extra_sensitive_substrings: [],
+      transforms: {},
     }),
     templates: z.array(TemplateDefinitionSchema).max(100).default([]),
+    agent_identity: AgentIdentityPolicySchema.optional(),
+    approvals: ApprovalsPolicySchema.optional(),
+    aggregates: AggregatesPolicySchema.optional(),
+    injection_scan: InjectionScanPolicySchema.optional(),
+    break_glass: BreakGlassPolicySchema.optional(),
+    agents: z
+      .record(AgentIdSchema, AgentPolicySchema)
+      .refine(
+        (a) => Object.keys(a).length <= MAX_POLICY_AGENTS,
+        `At most ${MAX_POLICY_AGENTS} agents may be declared`
+      )
+      .default({}),
   })
   .strict()
   .superRefine((doc, ctx) => {
@@ -306,6 +508,72 @@ export const PolicyFileSchema = z
           });
         }
       });
+    });
+    for (const [agentId, agent] of Object.entries(doc.agents)) {
+      const refs: Array<[string, string, Array<string | number>]> = [];
+      agent.roles?.forEach((r, i) => refs.push([r, "roles", ["agents", agentId, "roles", i]]));
+      if (agent.max_role) refs.push([agent.max_role, "max_role", ["agents", agentId, "max_role"]]);
+      if (agent.standalone_role) {
+        refs.push([agent.standalone_role, "standalone_role", ["agents", agentId, "standalone_role"]]);
+      }
+      for (const r of Object.keys(agent.pg_role_for ?? {})) {
+        refs.push([r, "pg_role_for", ["agents", agentId, "pg_role_for", r]]);
+      }
+      for (const [role, , path] of refs) {
+        if (!declared.has(role)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path,
+            message: `Unknown role '${role}' (declare it under roles)`,
+          });
+        }
+      }
+      if (agent.allow_standalone && !agent.standalone_role) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agents", agentId, "standalone_role"],
+          message: "allow_standalone needs standalone_role",
+        });
+      }
+      if (doc.agent_identity?.direct_clients.includes(agentId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agents", agentId],
+          message: `'${agentId}' is listed both as an agent and as a direct client`,
+        });
+      }
+    }
+    const ruleNames = new Set<string>();
+    doc.approvals?.rules.forEach((rule, i) => {
+      if (ruleNames.has(rule.name)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["approvals", "rules", i, "name"],
+          message: `Duplicate approval rule '${rule.name}'`,
+        });
+      }
+      ruleNames.add(rule.name);
+      rule.when.roles?.forEach((r, j) => {
+        if (!declared.has(r)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["approvals", "rules", i, "when", "roles", j],
+            message: `Unknown role '${r}' (declare it under roles)`,
+          });
+        }
+      });
+      const tz = rule.when.outside_hours?.timezone;
+      if (tz) {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone: tz });
+        } catch {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["approvals", "rules", i, "when", "outside_hours", "timezone"],
+            message: `Unknown time zone '${tz}'`,
+          });
+        }
+      }
     });
     if (doc.engine.type === "postgres") {
       for (const [name, role] of Object.entries(doc.roles)) {

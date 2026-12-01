@@ -42,10 +42,17 @@ export interface ResultPolicyInput {
   columns: string[];
   rows: Record<string, unknown>[];
   extraSensitiveSubstrings?: string[];
+  /**
+   * Output columns the gateway has already masked or tokenized (pii.transforms).
+   * Their names and values are exempt from the checks below; every other column
+   * is still checked.
+   */
+  transformedColumns?: readonly string[];
 }
 
 export function enforceResultPolicy(input: ResultPolicyInput): void {
   const { role, columns, rows, extraSensitiveSubstrings = [] } = input;
+  const transformed = new Set(input.transformedColumns ?? []);
   const allowPii = input.allowPii ?? roleHasPiiAccess(role);
 
   if (role === "unauthenticated") {
@@ -61,6 +68,7 @@ export function enforceResultPolicy(input: ResultPolicyInput): void {
 
   // 1. Fail closed on output column names matching protected PII identifiers
   for (const col of columns) {
+    if (transformed.has(col)) continue;
     const normalizedCol = col.trim().toLowerCase();
     if (PII_COLUMNS.has(normalizedCol)) {
       throw new SecurityResultPolicyViolation(
@@ -78,6 +86,7 @@ export function enforceResultPolicy(input: ResultPolicyInput): void {
     const row = rows[rowIdx];
     for (const [col, val] of Object.entries(row)) {
       if (val === null || val === undefined) continue;
+      if (transformed.has(col)) continue;
       const strVal =
         typeof val === "string"
           ? val
