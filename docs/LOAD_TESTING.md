@@ -36,7 +36,18 @@ During a 300 requests-per-second run each gateway container used about one full 
 
 - **The gateway is CPU-bound per replica.** Node.js runs request handling on one thread per process, so one replica uses about one core. Add replicas to add capacity.
 - **A bigger connection pool does not help when CPU is the limit.** Raising the pool from 10 to 20 connections per replica made throughput *worse* at 300 and 400 requests per second (raw results in `bench/load/*-pool20.json`), because more concurrent queries contended for the same CPUs.
-- The next optimisation step is profiling per-request CPU time in the gateway (SQL parsing, audit hashing, response encoding).
+- **CPU profiling found and fixed a client leak.** Under load the Redis rate-limit store kept creating new Redis clients instead of reusing one; it now keeps a single client per store, and a live Redis test checks that. The MCP library's per-request console line is now off by default when `NODE_ENV=production` (`MCP_SECURE_DB_REQUEST_LOG=true|false` overrides it). The throughput effect of these changes has not been re-measured on a quiet host, so the results above still describe the earlier build.
+
+### Profiling the gateway
+
+```bash
+docker compose -f docker-compose.load.yml -f load/docker-compose.profile.yml up --build -d --wait
+# run a k6 scenario (see below), then stop gateway-a so it writes its profile:
+docker compose -f docker-compose.load.yml -f load/docker-compose.profile.yml stop gateway-a
+node scripts/summarize-cpuprofile.mjs bench/profiles/<file>.cpuprofile --top 25
+```
+
+To compare two builds fairly, build each as an image and run them back to back with `load/docker-compose.ab.yml` (`GATEWAY_IMAGE=<tag>`), so both see the same background load on the host.
 
 ## Sizing guidance
 

@@ -210,6 +210,20 @@ function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undef
   return new RedisRateLimitStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
 }
 
+/**
+ * Whether the MCP library prints its human-readable line per HTTP request.
+ * MCP_SECURE_DB_REQUEST_LOG=true|false decides; by default it is on in
+ * development and off when NODE_ENV=production, where the structured NDJSON
+ * log and the audit trail already record every call and the extra console
+ * write per request costs measurable CPU under load.
+ */
+export function requestLogEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.MCP_SECURE_DB_REQUEST_LOG?.trim().toLowerCase();
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return env.NODE_ENV !== "production";
+}
+
 /** Summarises a tool result for its trace span (error class and row count). */
 function toolSpanOutcome(result: any): { isError: boolean; errorType?: string; returnedRows?: number } {
   const text: string | undefined = result?.content?.[0]?.text;
@@ -298,6 +312,7 @@ export function createSecureMcpServer(
     description:
       "Zero-trust SQL MCP gateway with declarative policy, live introspection, layered AST validation, parameterized templates, and isolated database execution",
     ...(oauthProvider ? { oauth: oauthProvider } : {}),
+    logging: { enabled: requestLogEnabled() },
   } as ConstructorParameters<typeof MCPServer>[0]) as MCPServer;
   const oauthEnabled = Boolean(oauthProvider);
 

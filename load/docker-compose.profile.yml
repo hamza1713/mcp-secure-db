@@ -1,0 +1,27 @@
+# Overlay for docker-compose.load.yml: run gateway-a under the V8 CPU profiler.
+#
+#   docker compose -f docker-compose.load.yml -f load/docker-compose.profile.yml up --build -d --wait
+#   (run a k6 scenario)
+#   docker compose -f docker-compose.load.yml -f load/docker-compose.profile.yml stop gateway-a
+#   node scripts/summarize-cpuprofile.mjs bench/profiles/<file>.cpuprofile
+#
+# The profile is written when the process exits (graceful stop), into bench/profiles/.
+services:
+  gateway-a:
+    command:
+      - "node"
+      - "--cpu-prof"
+      - "--cpu-prof-dir=/app/profiles"
+      - "dist/cli.js"
+      - "--config"
+      - "/app/load/policy.load.yaml"
+      - "--transport"
+      - "http"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+    user: "0:0"
+    volumes:
+      - ./load/policy.load.yaml:/app/load/policy.load.yaml:ro
+      - ./bench/profiles:/app/profiles

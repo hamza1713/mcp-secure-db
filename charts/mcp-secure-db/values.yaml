@@ -1,0 +1,200 @@
+# Default values for mcp-secure-db.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/hamza1713/mcp-secure-db
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Pin an exact image by digest (sha256:...); takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# --- Policy ---------------------------------------------------------------
+# Exactly one source is used, in this order:
+#   1. policy.existingConfigMap  (key: policy.existingConfigMapKey)
+#   2. policy.content            (inline YAML, rendered into a ConfigMap)
+#   3. policy.path               (a file already inside the image)
+policy:
+  existingConfigMap: ""
+  existingConfigMapKey: policy.yaml
+  content: ""
+  # The bundled demo policy runs on the built-in SQLite demo database.
+  path: /app/examples/policies/demo-saas.policy.yaml
+
+# --- Secrets --------------------------------------------------------------
+# Use an existing Secret (recommended), or let the chart create one from
+# secrets.values. Every key is optional; missing keys are simply not set.
+# Expected keys:
+#   DATABASE_URL                    PostgreSQL connection string (postgres engine)
+#   MCP_SECURE_DB_API_KEYS          JSON array of API keys and roles
+#   MCP_SECURE_DB_AUDIT_HMAC_KEY    key for the HMAC-SHA256 audit chain
+#   MCP_SECURE_DB_METRICS_TOKEN     bearer token for /metrics
+#   MCP_SECURE_DB_REDIS_URL         Redis URL (when rateLimit.store=redis)
+#   MCP_SECURE_DB_REDIS_KEY_SECRET  HMAC secret for Redis key names
+secrets:
+  existingSecret: ""
+  values: {}
+
+# --- Rate limiting --------------------------------------------------------
+rateLimit:
+  # "" keeps the policy's rate_limiting.store; "memory" or "redis" overrides it.
+  # With more than one replica, limits only hold across replicas with "redis".
+  store: ""
+  # Set true to knowingly run several replicas with per-replica memory limits.
+  allowPerReplicaMemory: false
+
+# --- Gateway settings (non-secret) ----------------------------------------
+config:
+  nodeEnv: production
+  logFormat: json
+  logLevel: info
+  # Engine override ("" keeps the policy's engine.type).
+  engine: ""
+  # OAuth/OIDC issuer URL; enables bearer-token sign-in when set.
+  oauthIssuer: ""
+  # Serve /metrics without a token (only behind a trusted network boundary).
+  metricsPublic: false
+  otel:
+    enabled: false
+    includeSql: false
+  # Seconds to keep serving after SIGTERM before draining, so load balancers
+  # stop routing to the pod first.
+  shutdownDelaySeconds: 5
+  # Seconds to wait for in-flight calls to finish before exiting.
+  drainTimeoutSeconds: 25
+
+# Extra environment variables (list of EnvVar) and envFrom sources.
+extraEnv: []
+extraEnvFrom: []
+
+# --- Audit log ------------------------------------------------------------
+audit:
+  path: /app/data/audit.jsonl
+  persistence:
+    # Without persistence the audit file lives in an emptyDir and is lost when
+    # the pod is deleted: ship it elsewhere (OpenTelemetry export) or enable a PVC.
+    # A ReadWriteOnce claim only suits a single replica.
+    enabled: false
+    existingClaim: ""
+    storageClass: ""
+    accessModes: [ReadWriteOnce]
+    size: 1Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automount: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mcp-secure-db.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 2
+
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 2
+  timeoutSeconds: 3
+  failureThreshold: 30
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  # Created only when more than one replica can run.
+  enabled: true
+  maxUnavailable: 1
+
+networkPolicy:
+  enabled: false
+  # Ingress sources allowed to reach the gateway (NetworkPolicyPeer list).
+  # Empty allows all sources in the cluster.
+  ingressFrom: []
+  # Egress rules (NetworkPolicyEgressRule list). DNS is always allowed.
+  # Empty with enabled=true denies all other egress; add your database,
+  # Redis, OAuth issuer and OTLP collector here.
+  egress: []
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+  # Secret key holding the /metrics bearer token (from secrets.existingSecret
+  # or the chart-created Secret). Ignored when config.metricsPublic is true.
+  tokenSecretKey: MCP_SECURE_DB_METRICS_TOKEN
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+extraVolumes: []
+extraVolumeMounts: []
+
+# `helm test`: checks /healthz and /readyz, and that an MCP call without
+# credentials is refused. With tests.apiKey set it also runs tests.query.
+tests:
+  apiKey: ""
+  query: SELECT COUNT(*) AS n FROM customers

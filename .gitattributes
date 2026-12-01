@@ -1,0 +1,3 @@
+# Helm/yamllint and chart-testing expect LF line endings.
+charts/** text eol=lf
+ct.yaml text eol=lf
