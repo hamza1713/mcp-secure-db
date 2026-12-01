@@ -2,6 +2,37 @@
   "name": "mcp-secure-db",
   "version": "1.0.0",
   "description": "Zero-trust SQL MCP gateway demonstrating declarative policy, live introspection, official PostgreSQL WASM AST validation, parameterized templates, and worker-isolated SQLite execution",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hamza1713/mcp-secure-db.git"
+  },
+  "homepage": "https://github.com/hamza1713/mcp-secure-db#readme",
+  "bugs": {
+    "url": "https://github.com/hamza1713/mcp-secure-db/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "sql",
+    "security",
+    "gateway",
+    "postgresql",
+    "sqlite",
+    "rbac",
+    "ai-agents"
+  ],
+  "files": [
+    "dist",
+    "examples/policies",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "type": "module",
   "bin": {
     "mcp-secure-db": "./dist/cli.js"
@@ -20,7 +51,7 @@
     "showcase": "tsx scripts/security-showcase.ts",
     "claims:lint": "node --experimental-strip-types scripts/claims-lint.ts",
     "deps:verify": "node --experimental-strip-types scripts/verify-deps.ts",
-    "bench": "vitest run tests/benchmark.test.ts",
+    "bench": "tsx bench/run-bench.ts",
     "test:unit": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "pg:up": "docker compose -f docker/docker-compose.postgres.yml up -d --wait",
@@ -28,9 +59,18 @@
     "test": "pnpm run build:cli && vitest run && pnpm run claims:lint && pnpm run deps:verify",
     "typecheck": "tsc --noEmit",
     "seed:company": "tsx scripts/seed-company-db.ts",
-    "test:gemini": "tsx scripts/gemini-live-tester.ts"
+    "test:gemini": "tsx scripts/gemini-live-tester.ts",
+    "prepack": "pnpm run build:cli"
   },
   "dependencies": {
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/api-logs": "0.223.2",
+    "@opentelemetry/exporter-logs-otlp-http": "0.223.2",
+    "@opentelemetry/exporter-trace-otlp-http": "0.223.2",
+    "@opentelemetry/resources": "2.12.1",
+    "@opentelemetry/sdk-logs": "0.223.2",
+    "@opentelemetry/sdk-trace-base": "2.12.1",
+    "@redis/client": "6.3.1",
     "dotenv": "18.0.9",
     "libpg-query": "18.2.4",
     "mcp-use": "2.12.2",

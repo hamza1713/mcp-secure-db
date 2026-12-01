@@ -4,6 +4,110 @@ import path from "node:path";
 import { AuditLogEntry, UserRole } from "../types.js";
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB rotation threshold
+const DEFAULT_MAX_ROTATED_FILES = 5;
+const SEGMENT_SUFFIX_REGEX = /\.seg-(\d{12})$/;
+
+/** Path of the rotated segment whose last entry has sequence number `lastSeq`. */
+function rotatedSegmentPath(logFilePath: string, lastSeq: number): string {
+  return `${logFilePath}.seg-${String(lastSeq).padStart(12, "0")}`;
+}
+
+/**
+ * Lists an audit log's segments in chain order: rotated segments (oldest first,
+ * ordered by their last sequence number), then the active file when present.
+ */
+export function listAuditSegments(logFilePath: string): string[] {
+  const absPath = path.resolve(logFilePath);
+  const dir = path.dirname(absPath);
+  const base = path.basename(absPath);
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const rotated = names
+    .filter((n) => n.startsWith(base + ".") && SEGMENT_SUFFIX_REGEX.test(n))
+    .sort()
+    .map((n) => path.join(dir, n));
+  return fs.existsSync(absPath) ? [...rotated, absPath] : rotated;
+}
+
+export interface AuditChainSegmentsResult {
+  valid: boolean;
+  segments: AuditChainVerificationResult[];
+  totalEntries: number;
+  firstSeq: number | null;
+  lastSeq: number | null;
+  lastHash: string | null;
+  failureFile?: string;
+  error?: string;
+}
+
+/**
+ * Verifies an audit log together with all retained rotated segments. Each
+ * segment must continue exactly from the previous segment's last sequence
+ * number and hash, so a deleted, reordered or edited segment is detected.
+ * The oldest retained segment may start mid-chain after retention pruning.
+ */
+export function verifyAuditLogChain(
+  logFilePath: string,
+  options: Pick<AuditChainVerificationOptions, "hmacKey"> = {}
+): AuditChainSegmentsResult {
+  const files = listAuditSegments(logFilePath);
+  const results: AuditChainVerificationResult[] = [];
+  let firstSeq: number | null = null;
+  let prev: AuditChainVerificationResult | null = null;
+  let totalEntries = 0;
+
+  if (files.length === 0) {
+    const missing = verifyAuditLogFile(logFilePath, options);
+    return {
+      valid: missing.valid,
+      segments: [missing],
+      totalEntries: 0,
+      firstSeq: null,
+      lastSeq: null,
+      lastHash: null,
+      ...(missing.error ? { error: missing.error, failureFile: missing.filePath } : {}),
+    };
+  }
+
+  for (const file of files) {
+    const continuing = prev !== null && prev.lastSeq !== null && prev.lastHash !== null;
+    const result = verifyAuditLogFile(file, {
+      ...options,
+      ...(continuing
+        ? { expectedStartSeq: prev!.lastSeq! + 1, expectedPrevHash: prev!.lastHash! }
+        : {}),
+    });
+    results.push(result);
+    totalEntries += result.totalEntries;
+    if (firstSeq === null) firstSeq = result.firstSeq;
+    if (!result.valid) {
+      return {
+        valid: false,
+        segments: results,
+        totalEntries,
+        firstSeq,
+        lastSeq: result.lastSeq,
+        lastHash: result.lastHash,
+        failureFile: result.filePath,
+        error: `Audit chain broken in segment '${path.basename(result.filePath)}': ${result.error}`,
+      };
+    }
+    if (result.lastSeq !== null) prev = result;
+  }
+
+  return {
+    valid: true,
+    segments: results,
+    totalEntries,
+    firstSeq,
+    lastSeq: prev?.lastSeq ?? null,
+    lastHash: prev?.lastHash ?? null,
+  };
+}
 const DEFAULT_TAIL_READ_BYTES = 256 * 1024; // 256 KiB tail-chunk read bound
 export const AUDIT_GENESIS_HASH = "0".repeat(64);
 const HEX_SHA256_REGEX = /^[0-9a-f]{64}$/;
@@ -367,6 +471,11 @@ export interface AuditLoggerOptions {
   maxFileBytes?: number;
   tailReadBytes?: number;
   hmacKey?: string;
+  /**
+   * Rotated segments to keep (oldest are deleted beyond this). Defaults to
+   * MCP_SECURE_DB_AUDIT_MAX_FILES; 0 keeps every segment.
+   */
+  maxRotatedFiles?: number;
 }
 
 /**
@@ -383,9 +492,11 @@ export class AuditLogger {
   private persistentLoggingEnabled: boolean;
   private maxFileBytes: number;
   private tailReadBytes: number;
+  private maxRotatedFiles: number;
   private hmacKey?: string;
   private dirEnsured = false;
   private persistenceFailureWarned = false;
+  private sinks: Array<(entry: AuditLogEntry) => void> = [];
   private chainInitialized = false;
   private lastSeq = 0;
   private lastHash = AUDIT_GENESIS_HASH;
@@ -396,6 +507,14 @@ export class AuditLogger {
       ? path.resolve(envPath)
       : path.resolve(process.cwd(), "data", "audit.jsonl");
     const envHmac = process.env.MCP_SECURE_DB_AUDIT_HMAC_KEY?.trim() || undefined;
+    const envMaxFiles = Number.parseInt(
+      process.env.MCP_SECURE_DB_AUDIT_MAX_FILES?.trim() ?? "",
+      10
+    );
+    this.maxRotatedFiles =
+      Number.isInteger(envMaxFiles) && envMaxFiles >= 0
+        ? envMaxFiles
+        : DEFAULT_MAX_ROTATED_FILES;
 
     if (typeof options === "number") {
       this.maxSize = options;
@@ -410,6 +529,9 @@ export class AuditLogger {
       this.persistentLoggingEnabled = options.enablePersistence ?? true;
       this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
       this.tailReadBytes = options.tailReadBytes ?? DEFAULT_TAIL_READ_BYTES;
+      if (options.maxRotatedFiles !== undefined) {
+        this.maxRotatedFiles = Math.max(0, Math.trunc(options.maxRotatedFiles));
+      }
       this.hmacKey =
         options.hmacKey !== undefined
           ? options.hmacKey.trim() || undefined
@@ -470,22 +592,38 @@ export class AuditLogger {
     return signed;
   }
 
+  /** Deletes the oldest rotated segments beyond the retention limit (0 = keep all). */
+  private pruneRotatedSegments(): void {
+    if (this.maxRotatedFiles === 0) return;
+    const rotated = listAuditSegments(this.logFilePath).filter((p) =>
+      SEGMENT_SUFFIX_REGEX.test(p)
+    );
+    const excess = rotated.length - this.maxRotatedFiles;
+    for (let i = 0; i < excess; i++) {
+      try {
+        fs.unlinkSync(rotated[i]);
+      } catch {
+        // A segment that cannot be removed is kept; retention is best effort.
+      }
+    }
+  }
+
   private rotateIfNeeded(): void {
     try {
       const stat = fs.statSync(this.logFilePath);
       if (stat.size >= this.maxFileBytes) {
-        const rotatedPath = `${this.logFilePath}.1`;
-        if (fs.existsSync(rotatedPath)) {
-          fs.unlinkSync(rotatedPath);
-        }
+        // Name the segment after its last sequence number: unique, sortable and
+        // never overwriting earlier history.
+        const rotatedPath = rotatedSegmentPath(this.logFilePath, this.lastSeq);
         fs.renameSync(this.logFilePath, rotatedPath);
+        this.pruneRotatedSegments();
 
         // Anchor the fresh segment cryptographically to the final hash of the rotated file
         const anchor = this.signEntry({
           id: `audit_rot_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
           timestamp: new Date().toISOString(),
           principal: "system",
-          role: "admin",
+          role: "system",
           query: "[AUDIT_LOG_ROTATION]",
           status: "ROTATION_ANCHOR",
           reason: `Rotated prior audit segment to ${path.basename(rotatedPath)}`,
@@ -577,7 +715,25 @@ export class AuditLogger {
       }
     }
 
+    // Fan out to export sinks only after the entry is signed and written, so the
+    // local chain stays the record of truth. A failing sink never blocks auditing.
+    for (const sink of this.sinks) {
+      try {
+        sink(fullEntry);
+      } catch {
+        // export is best effort
+      }
+    }
+
     return fullEntry;
+  }
+
+  /** Registers a callback that receives every signed entry (e.g. OTLP export). */
+  addSink(sink: (entry: AuditLogEntry) => void): () => void {
+    this.sinks.push(sink);
+    return () => {
+      this.sinks = this.sinks.filter((s) => s !== sink);
+    };
   }
 
   getChainState(): {
@@ -595,6 +751,11 @@ export class AuditLogger {
 
   verifyFile(): AuditChainVerificationResult {
     return verifyAuditLogFile(this.logFilePath, { hmacKey: this.hmacKey });
+  }
+
+  /** Verifies the active file together with every retained rotated segment. */
+  verifyChain(): AuditChainSegmentsResult {
+    return verifyAuditLogChain(this.logFilePath, { hmacKey: this.hmacKey });
   }
 
   getEntries(limit = 50, roleFilter?: UserRole): AuditLogEntry[] {

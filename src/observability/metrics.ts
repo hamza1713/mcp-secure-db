@@ -90,6 +90,8 @@ export class MetricsRegistry {
   private executionHistogram = createHistogram(EXECUTION_BUCKETS_MS);
   private auditChainSeq = 0;
   private poolStats: SqliteWorkerPoolStats | null = null;
+  private extraCounters = new Map<string, { help: string; values: Map<string, number> }>();
+  private pgPoolStats: { max: number; total: number; idle: number; waiting: number } | null = null;
   private readonly startedAtEpochSec = Math.floor(Date.now() / 1000);
 
   public incRequest(
@@ -120,6 +122,31 @@ export class MetricsRegistry {
     );
   }
 
+  /**
+   * Increments a named counter (`mcp_secure_db_*`) with low-cardinality labels.
+   * Used by optional subsystems such as the shared rate-limit store and telemetry.
+   */
+  public incCounter(
+    name: string,
+    help: string,
+    labels: Record<string, string> = {},
+    by = 1
+  ): void {
+    if (!/^mcp_secure_db_[a-z0-9_]+$/.test(name)) return;
+    let counter = this.extraCounters.get(name);
+    if (!counter) {
+      counter = { help, values: new Map() };
+      this.extraCounters.set(name, counter);
+    }
+    const key = Object.keys(labels).length > 0 ? formatLabels(labels) : "";
+    counter.values.set(key, (counter.values.get(key) ?? 0) + Math.max(0, by));
+  }
+
+  public getCounter(name: string, labels: Record<string, string> = {}): number {
+    const key = Object.keys(labels).length > 0 ? formatLabels(labels) : "";
+    return this.extraCounters.get(name)?.values.get(key) ?? 0;
+  }
+
   public incWorkerTermination(): void {
     this.workerTerminations += 1;
   }
@@ -134,6 +161,12 @@ export class MetricsRegistry {
 
   public setAuditChainSeq(seq: number): void {
     this.auditChainSeq = Math.max(0, Math.trunc(seq));
+  }
+
+  public setPgPoolStats(
+    stats: { max: number; total: number; idle: number; waiting: number } | null
+  ): void {
+    this.pgPoolStats = stats;
   }
 
   public setSqlitePoolStats(stats: SqliteWorkerPoolStats | null): void {
@@ -212,10 +245,30 @@ export class MetricsRegistry {
       );
     }
 
+    if (this.pgPoolStats) {
+      lines.push(
+        "# HELP mcp_secure_db_pg_pool_connections PostgreSQL connection pool size and usage.",
+        "# TYPE mcp_secure_db_pg_pool_connections gauge",
+        `mcp_secure_db_pg_pool_connections{state="max"} ${this.pgPoolStats.max}`,
+        `mcp_secure_db_pg_pool_connections{state="total"} ${this.pgPoolStats.total}`,
+        `mcp_secure_db_pg_pool_connections{state="idle"} ${this.pgPoolStats.idle}`,
+        `mcp_secure_db_pg_pool_connections{state="waiting"} ${this.pgPoolStats.waiting}`
+      );
+    }
+
+    for (const [name, counter] of [...this.extraCounters.entries()].sort()) {
+      lines.push(`# HELP ${name} ${counter.help}`, `# TYPE ${name} counter`);
+      for (const [labels, val] of [...counter.values.entries()].sort()) {
+        lines.push(`${name}${labels} ${val}`);
+      }
+    }
+
     return lines.join("\n") + "\n";
   }
 
   public reset(): void {
+    this.extraCounters.clear();
+    this.pgPoolStats = null;
     this.requestCounters.clear();
     this.blockCounters.clear();
     this.rowsReturnedCounters.clear();

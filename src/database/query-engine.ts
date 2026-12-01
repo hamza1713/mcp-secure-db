@@ -49,11 +49,23 @@ export interface FilteredCatalogEntry {
   redactedPiiColumnCount: number;
 }
 
+export interface PgPoolStats {
+  /** Configured maximum connections. */
+  max: number;
+  /** Open connections (idle + in use). */
+  total: number;
+  idle: number;
+  /** Queries waiting for a free connection. */
+  waiting: number;
+}
+
 export interface QueryEngine {
   init(): Promise<void>;
   healthCheck(): Promise<boolean>;
   getActivePolicy(): ResolvedPolicy;
   getPoolStats?(): SqliteWorkerPoolStats;
+  /** PostgreSQL connection pool usage (PostgreSQL engine only). */
+  getPgPoolStats?(): PgPoolStats;
   validate(sql: string, role: UserRole): ValidationResult;
   executeQuery(
     sql: string,
@@ -131,6 +143,8 @@ export function createQueryEngine(
         ssl: policy.engine.ssl,
         roleTableAllowlist: policy.roleAllowedTables,
         policy,
+        audit: options.audit,
+        metrics: options.metrics,
         ...options.postgresOptions,
       });
     }
@@ -163,6 +177,8 @@ export function createQueryEngine(
     return new PostgresQueryEngine({
       connectionString,
       policy: buildDefaultDemoPolicy("postgres"),
+      audit: options.audit,
+      metrics: options.metrics,
       ...options.postgresOptions,
     });
   }

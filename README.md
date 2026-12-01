@@ -37,12 +37,13 @@ The OWASP MCP Top 10 lists command injection, prompt injection through contextua
 ## What it does
 
 - **Read-only, enforced three times.** The SQL validator, the SQLite authorizer and the engine's read-only mode each block writes on their own [E:CLAIM-006] [E:CLAIM-026].
-- **Role-aware.** Each caller sees only the tools, tables and columns their role allows; unauthenticated callers get almost nothing [E:CLAIM-017] [E:CLAIM-015].
+- **Role-aware.** Each caller sees only the tools, tables and columns their role allows; unauthenticated callers get almost nothing [E:CLAIM-017] [E:CLAIM-015]. Define your own roles in the policy file [E:CLAIM-069].
 - **PII stays hidden.** Restricted columns are blocked in the query, at the engine and again in the results, including through aliases, views and CTEs [E:CLAIM-020].
 - **No runaway queries.** Queries run in a worker thread that is killed at a hard deadline [E:CLAIM-025].
 - **Zero LLM calls in the safety path.** Validation is plain code: predictable, fast and not injectable [E:CLAIM-003].
 - **Every call is recorded.** A tamper-evident, hash-chained audit log you can verify from the CLI [E:CLAIM-060].
 - **Works with your database.** SQLite out of the box, PostgreSQL with read-only transactions and least-privilege roles [E:CLAIM-043] [E:CLAIM-050].
+- **Runs as several copies.** Rate limits can be shared through Redis and block queries if Redis is unreachable; tool calls and audit entries export over OpenTelemetry [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
 
 ## How it works
 
@@ -112,6 +113,8 @@ pnpm dev           # start the server locally (copy .env.example to .env first)
 
 **Docker:** `docker build -t mcp-secure-db . && docker run --rm -p 8000:8000 mcp-secure-db` runs as a non-root user [E:CLAIM-011].
 
+**Releases** ship as an npm package, a container image on GHCR and a Helm chart; see [docs/RELEASING.md](docs/RELEASING.md) and the [install commands](docs/REFERENCE.md#install-a-release-npm-container-image-helm).
+
 ## Who it's for
 
 - Teams adding an "ask your data" agent who need it to stay read-only and role-aware.
@@ -122,7 +125,8 @@ pnpm dev           # start the server locally (copy .env.example to .env first)
 
 Every claim in this README is tagged with an evidence ID that maps to a test, file or benchmark in the [claims ledger](docs/CLAIMS.md). A claims linter fails CI if a number or claim has no supported evidence [E:CLAIM-037].
 
-- **Test suite:** 313 automated tests across 24 test files [E:CLAIM-048]
+- **Test suite:** 373 automated tests across 28 test files [E:CLAIM-048], plus live Redis and Keycloak tests in CI [E:CLAIM-073] [E:CLAIM-077]
+- **Load testing:** k6 scenarios against two replicas behind a load balancer, with results and sizing notes in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) [E:CLAIM-078]
 - **Bypass corpus:** 32 categorized attack vectors [E:CLAIM-039]
 - **Differential testing:** the validator and the real SQLite engine are checked against each other for disagreements [E:CLAIM-040]
 - **Fuzzing:** 300 generated and mutated queries checked against safety invariants [E:CLAIM-041]
@@ -137,7 +141,7 @@ Mapped against the official OWASP MCP Top 10 (2025, beta). The server **addresse
 
 - **It does not stop prompt injection itself.** It limits what an injected agent can *do*; it cannot stop an agent from reading data its role is allowed to read [E:CLAIM-046].
 - **Inference is still possible** across columns a role may legitimately query.
-- **Rate limits are per process** and reset on restart [E:CLAIM-044].
+- **Rate limits are per process by default** and reset on restart; use the Redis store when running more than one copy [E:CLAIM-073].
 - **Reference implementation.** Tests were written alongside the code; get an independent security review before any production deployment.
 - **No compliance claim.** No claim of GDPR, HIPAA, SOC 2 or PCI compliance is made; that is out of scope.
 
@@ -155,6 +159,9 @@ Built by [Hamza Ali](https://github.com/hamza1713) with AI coding assistants. Th
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Design decisions, alternatives considered and trade-offs |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Lethal-trifecta analysis, per-layer limits, OWASP MCP and LLM Top 10 mapping |
 | [docs/CLAIMS.md](docs/CLAIMS.md) | Evidence ledger behind every claim |
+| [docs/OAUTH_IDP_SETUP.md](docs/OAUTH_IDP_SETUP.md) | Single sign-on setup for Keycloak, Okta, Entra ID and Auth0 |
+| [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) | Load-test method, results and sizing guidance |
+| [docs/RELEASING.md](docs/RELEASING.md) | How versions, changelogs and published artifacts are produced |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability |
 
 ## License

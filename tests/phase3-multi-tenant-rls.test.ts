@@ -135,7 +135,8 @@ describe("Phase 3: Multi-Tenant Isolation (RBAC, :ctx.* Templates & PostgreSQL R
         roles: {
           public_viewer: { tables: ["tenant_orders"] },
           analyst: { tables: ["tenant_orders"] },
-          admin: { tables: ["tenant_orders"], allow_pii: true },
+          // Cross-tenant admin access is an explicit opt-in (no implicit admin bypass).
+          admin: { tables: ["tenant_orders"], allow_pii: true, bypass_tenant_requirement: true },
         },
         templates: [
           {
@@ -252,7 +253,7 @@ describe("Phase 3: Multi-Tenant Isolation (RBAC, :ctx.* Templates & PostgreSQL R
         "TenantContextRequired"
       );
 
-      // 5. Admin without tenantId is allowed ad-hoc SQL, but still cannot bypass a `:ctx.tenant_id` template without a tenantId
+      // 5. Admin with explicit bypass_tenant_requirement is allowed ad-hoc SQL without a tenantId, but still cannot bypass a `:ctx.tenant_id` template without a tenantId
       const adminAdhoc = await postMcp(
         instance.server,
         "tools/call",

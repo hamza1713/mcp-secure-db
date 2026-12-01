@@ -1,0 +1,13 @@
+# Used by `ct install` in CI: demo SQLite policy, one API key, and the helm
+# test runs a real query with that key.
+secrets:
+  values:
+    MCP_SECURE_DB_API_KEYS: '[{"token":"ci-only-analyst-key","principal":"ci@chart.test","role":"analyst"}]'
+    MCP_SECURE_DB_AUDIT_HMAC_KEY: ci-only-audit-hmac-key
+    MCP_SECURE_DB_METRICS_TOKEN: ci-only-metrics-token
+tests:
+  apiKey: ci-only-analyst-key
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi

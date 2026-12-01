@@ -31,9 +31,24 @@ import {
   StructuredLogger,
 } from "./observability/logger.js";
 import { SecurityContext, UserRole } from "./types.js";
+import { VERSION } from "./version.js";
+import type { RateLimitStore } from "./security/rate-limit-store.js";
+import {
+  noopTelemetry,
+  Telemetry,
+  telemetryFromEnv,
+} from "./observability/telemetry.js";
+import { RedisRateLimitStore } from "./security/redis-rate-limit-store.js";
+import {
+  InflightTracker,
+  installGracefulShutdown,
+  isProcessShutdownClaimed,
+} from "./lifecycle/shutdown.js";
 import type { OAuthProvider } from "mcp-use/oauth";
 import {
-  oauthProviderFromEnv,
+  createSecureDbOAuthProvider,
+  OAuthConfigError,
+  readOAuthConfigFromEnv,
   type SecureDbOAuthUser,
 } from "./security/oauth-provider.js";
 
@@ -57,6 +72,10 @@ export interface CreateSecureMcpServerOptions {
    * When a provider is active, every MCP request must carry a valid JWT access token.
    */
   oauth?: OAuthProvider<SecureDbOAuthUser> | null;
+  /** Shared store for rate limits (overrides the policy's rate_limiting.store). */
+  rateLimitStore?: RateLimitStore;
+  /** OpenTelemetry export (defaults to MCP_SECURE_DB_OTEL_ENABLED settings). */
+  telemetry?: Telemetry;
   rateLimiter?: RateLimiter;
   validationLimiter?: RateLimiter;
   metrics?: MetricsRegistry;
@@ -66,6 +85,13 @@ export interface CreateSecureMcpServerOptions {
 
 export interface SecureMcpServerInstance {
   server: MCPServer;
+  /** In-flight tool calls; draining makes /readyz fail and refuses new calls. */
+  inflight: InflightTracker;
+  /** Shared rate-limit store when one is configured (closed on shutdown). */
+  rateLimitStore?: RateLimitStore;
+  /** Closes resources owned by this instance other than the engine (e.g. Redis). */
+  closeResources: () => Promise<void>;
+  telemetry: Telemetry;
   engine: QueryEngine;
   policy: ResolvedPolicy;
   rbac: RBACManager;
@@ -96,20 +122,16 @@ export interface SecureMcpServerInstance {
 }
 
 function buildRoleToolsForPolicy(policy: ResolvedPolicy): Record<UserRole, string[]> {
-  const map: Record<UserRole, string[]> = {
-    unauthenticated: ["whoami"],
-    public_viewer: ["whoami", "list_tables", "describe_table"],
-    analyst: ["whoami", "list_tables", "describe_table"],
-    admin: ["whoami", "list_tables", "describe_table", "get_security_audit_log"],
-  };
+  const map: Record<string, string[]> = { unauthenticated: ["whoami"] };
+  for (const [name, role] of Object.entries(policy.roles)) {
+    map[name] = ["whoami", "list_tables", "describe_table"];
+    if (role.canReadAudit) map[name].push("get_security_audit_log");
+    if (policy.adhocSql.enabled) map[name].push("verify_query_safety");
+  }
 
   if (policy.adhocSql.enabled) {
-    map.public_viewer.push("verify_query_safety");
-    map.analyst.push("verify_query_safety");
-    map.admin.push("verify_query_safety");
-
     for (const r of policy.adhocSql.allowedRoles) {
-      if (!map[r].includes("execute_analytical_sql")) {
+      if (Object.hasOwn(map, r) && !map[r].includes("execute_analytical_sql")) {
         map[r].push("execute_analytical_sql");
       }
     }
@@ -117,13 +139,112 @@ function buildRoleToolsForPolicy(policy: ResolvedPolicy): Record<UserRole, strin
 
   for (const tmpl of policy.templates) {
     for (const role of tmpl.allowed_roles) {
-      if (!map[role].includes(tmpl.name)) {
+      if (Object.hasOwn(map, role) && !map[role].includes(tmpl.name)) {
         map[role].push(tmpl.name);
       }
     }
   }
 
-  return map;
+  return map as Record<UserRole, string[]>;
+}
+
+/** Resources, prompts and ranks per role, derived from the policy's role capabilities. */
+function buildRoleAccessForPolicy(policy: ResolvedPolicy): {
+  roleResources: Record<string, string[]>;
+  rolePrompts: Record<string, string[]>;
+  roleRanks: Record<string, number>;
+} {
+  const roleResources: Record<string, string[]> = { unauthenticated: [] };
+  const rolePrompts: Record<string, string[]> = { unauthenticated: [] };
+  const roleRanks: Record<string, number> = {};
+  for (const [name, role] of Object.entries(policy.roles)) {
+    roleResources[name] = ["schema://catalog", "policy://security-rules"];
+    rolePrompts[name] = [];
+    if (policy.adhocSql.allowedRoles.includes(name)) {
+      rolePrompts[name].push("executive_analytics");
+    }
+    if (role.canReadAudit) rolePrompts[name].push("red_team_security_audit");
+    roleRanks[name] = role.rank;
+  }
+  return { roleResources, rolePrompts, roleRanks };
+}
+
+/**
+ * Builds the OAuth provider from MCP_SECURE_DB_OAUTH_* settings, rejecting a role
+ * map that targets a role the active policy does not define.
+ */
+function oauthProviderForPolicy(policy: ResolvedPolicy) {
+  const config = readOAuthConfigFromEnv();
+  if (!config) return undefined;
+  const unknown = [...new Set(Object.values(config.roleMap))].filter(
+    (role) => !Object.hasOwn(policy.roles, role)
+  );
+  if (unknown.length > 0) {
+    throw new OAuthConfigError(
+      `MCP_SECURE_DB_OAUTH_ROLE_MAP targets role(s) not defined in the policy: ${unknown.join(", ")}.`
+    );
+  }
+  return createSecureDbOAuthProvider(config);
+}
+
+/**
+ * Builds the shared rate-limit store selected by MCP_SECURE_DB_RATE_LIMIT_STORE
+ * (if set) or the policy. Redis without MCP_SECURE_DB_REDIS_URL stops startup
+ * rather than silently falling back to per-process limits.
+ */
+function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undefined {
+  const envStore = process.env.MCP_SECURE_DB_RATE_LIMIT_STORE?.trim().toLowerCase();
+  if (envStore && envStore !== "memory" && envStore !== "redis") {
+    throw new Error(
+      `ConfigurationError: MCP_SECURE_DB_RATE_LIMIT_STORE must be "memory" or "redis" (got "${envStore}").`
+    );
+  }
+  const kind = (envStore as "memory" | "redis" | undefined) ?? policy.rateLimiting.store;
+  if (kind !== "redis") return undefined;
+  const url = process.env.MCP_SECURE_DB_REDIS_URL?.trim();
+  if (!url) {
+    throw new Error(
+      "ConfigurationError: rate-limit store is 'redis' but MCP_SECURE_DB_REDIS_URL is not set."
+    );
+  }
+  return new RedisRateLimitStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
+}
+
+/**
+ * Whether the MCP library prints its human-readable line per HTTP request.
+ * MCP_SECURE_DB_REQUEST_LOG=true|false decides; by default it is on in
+ * development and off when NODE_ENV=production, where the structured NDJSON
+ * log and the audit trail already record every call and the extra console
+ * write per request costs measurable CPU under load.
+ */
+export function requestLogEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.MCP_SECURE_DB_REQUEST_LOG?.trim().toLowerCase();
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return env.NODE_ENV !== "production";
+}
+
+/** Summarises a tool result for its trace span (error class and row count). */
+function toolSpanOutcome(result: any): { isError: boolean; errorType?: string; returnedRows?: number } {
+  const text: string | undefined = result?.content?.[0]?.text;
+  if (result?.isError) {
+    const match = typeof text === "string" ? /^([A-Za-z][A-Za-z0-9_]{0,63})\b/.exec(text) : null;
+    return { isError: true, errorType: match?.[1] ?? "tool_error" };
+  }
+  if (typeof text === "string" && text.startsWith("{")) {
+    try {
+      const body = JSON.parse(text);
+      if (typeof body?.rowCount === "number") return { isError: false, returnedRows: body.rowCount };
+    } catch {
+      // not JSON
+    }
+  }
+  return { isError: false };
+}
+
+/** True when the role may read the audit log tool and /metrics. */
+function roleCanReadAudit(policy: ResolvedPolicy, role: UserRole): boolean {
+  return Object.hasOwn(policy.roles, role) && policy.roles[role].canReadAudit;
 }
 
 export function createSecureMcpServer(
@@ -146,26 +267,52 @@ export function createSecureMcpServer(
     policy.mode === "default_demo" && policy.templates.length === 0
       ? ROLE_TOOLS
       : buildRoleToolsForPolicy(policy);
-  const rbac = new RBACManager({ roleTools });
+  const rbac = new RBACManager({ roleTools, ...buildRoleAccessForPolicy(policy) });
+  const inflight = new InflightTracker();
 
+  const rateLimitStore = options.rateLimitStore ?? rateLimitStoreForPolicy(policy);
+  const telemetry =
+    options.telemetry ?? telemetryFromEnv({ serviceVersion: VERSION, metrics: activeMetrics });
+  // Only attach the audit export sink when telemetry is configured.
+  const detachAuditSink =
+    telemetry === noopTelemetry
+      ? () => {}
+      : activeAudit.addSink((entry) => telemetry.emitAudit(entry));
+  const limiterOptions = (namespace: string) => ({
+    namespace,
+    metrics: activeMetrics,
+    ...(rateLimitStore
+      ? {
+          store: rateLimitStore,
+          commandTimeoutSeconds: policy.rateLimiting.commandTimeoutSeconds,
+        }
+      : {}),
+  });
   const queryRateLimiter =
     options.rateLimiter ??
-    (policy.mode === "file"
-      ? new RateLimiter(policy.rateLimits)
+    (policy.mode === "file" || rateLimitStore
+      ? new RateLimiter(policy.rateLimits, limiterOptions("query"))
       : defaultRateLimiter);
-  const dryRunRateLimiter = options.validationLimiter ?? validationRateLimiter;
+  const dryRunRateLimiter =
+    options.validationLimiter ??
+    (policy.mode === "file" || rateLimitStore
+      ? new RateLimiter(policy.validationRateLimits, limiterOptions("validation"))
+      : validationRateLimiter);
 
   const oauthProvider =
-    options.oauth === undefined ? oauthProviderFromEnv() : options.oauth ?? undefined;
+    options.oauth === undefined
+      ? oauthProviderForPolicy(policy)
+      : options.oauth ?? undefined;
 
   // ServerConfig's OAuth branch is generic over the user type; the instance is
   // exposed as a plain MCPServer because callbacks read ctx.auth defensively.
   const server = new MCPServer({
     name: "mcp-secure-db",
-    version: "1.0.0",
+    version: VERSION,
     description:
       "Zero-trust SQL MCP gateway with declarative policy, live introspection, layered AST validation, parameterized templates, and isolated database execution",
     ...(oauthProvider ? { oauth: oauthProvider } : {}),
+    logging: { enabled: requestLogEnabled() },
   } as ConstructorParameters<typeof MCPServer>[0]) as MCPServer;
   const oauthEnabled = Boolean(oauthProvider);
 
@@ -360,7 +507,7 @@ export function createSecureMcpServer(
       {
         status: "ok",
         service: "mcp-secure-db",
-        version: "1.0.0",
+        version: VERSION,
         engine: policy.engine.type,
         policyMode: policy.mode,
         adhocSqlEnabled: policy.adhocSql.enabled,
@@ -372,13 +519,26 @@ export function createSecureMcpServer(
   );
 
   server.get("/readyz", async (c) => {
-    const ready = await engine.healthCheck();
-    const poolStats = engine.getPoolStats?.();
+    if (inflight.draining) {
+      return c.json(
+        { status: "draining", service: "mcp-secure-db", engine: policy.engine.type },
+        503
+      );
+    }
+    const engineReady = await engine.healthCheck();
+    // With a shared store, the gateway cannot serve queries while it is down.
+    const storeReady = rateLimitStore ? await queryRateLimiter.ping() : true;
+    const ready = engineReady && storeReady;
+    const poolStats = engine.getPoolStats?.() ?? engine.getPgPoolStats?.();
     return c.json(
       {
         status: ready ? "ready" : "not_ready",
         service: "mcp-secure-db",
         engine: policy.engine.type,
+        rateLimitStore: {
+          kind: rateLimitStore ? rateLimitStore.kind : "memory",
+          ok: storeReady,
+        },
         ...(poolStats ? { pool: poolStats } : {}),
       },
       ready ? 200 : 503
@@ -427,7 +587,7 @@ export function createSecureMcpServer(
             401
           );
         }
-        if (secCtx.role !== "admin") {
+        if (!roleCanReadAudit(policy, secCtx.role)) {
           return c.json(
             {
               error:
@@ -441,6 +601,7 @@ export function createSecureMcpServer(
 
     activeMetrics.setAuditChainSeq(activeAudit.getChainState().seq);
     activeMetrics.setSqlitePoolStats(engine.getPoolStats?.() ?? null);
+    activeMetrics.setPgPoolStats(engine.getPgPoolStats?.() ?? null);
     return c.text(activeMetrics.renderPrometheus(), 200, {
       "content-type": "text/plain; version=0.0.4; charset=utf-8",
       "cache-control": "no-store",
@@ -457,6 +618,17 @@ export function createSecureMcpServer(
   });
 
   server.use("mcp:tools/call", async (ctx, next) => {
+    if (inflight.draining) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "ServerShuttingDown: this instance is shutting down and accepts no new calls. Retry the request.",
+          },
+        ],
+        isError: true,
+      } as any;
+    }
     const toolName = ctx.params.name;
     const argToken =
       typeof ctx.params.arguments?.token === "string"
@@ -469,7 +641,7 @@ export function createSecureMcpServer(
       const minRole = tmpl
         ? tmpl.definition.allowed_roles.join("|")
         : toolName === "get_security_audit_log"
-          ? "admin"
+          ? "role with can_read_audit"
           : toolName === "execute_analytical_sql"
             ? policy.adhocSql.enabled
               ? policy.adhocSql.allowedRoles.join("|")
@@ -478,7 +650,26 @@ export function createSecureMcpServer(
       return denyToolCall(secCtx, toolName, minRole, `CALL ${toolName}`);
     }
 
-    return next();
+    const release = inflight.enter();
+    const args = (ctx.params.arguments ?? {}) as Record<string, unknown>;
+    const span = telemetry.startToolSpan({
+      tool: toolName,
+      role: secCtx.role,
+      principal: secCtx.principal,
+      sessionId: (ctx as any).session?.sessionId,
+      traceparent: (ctx.params as any)?._meta?.traceparent,
+      dbSystem: policy.engine.type === "postgres" ? "postgresql" : "sqlite",
+      queryText: typeof args.query === "string" ? args.query : undefined,
+    });
+    let outcome: ReturnType<typeof toolSpanOutcome> = { isError: true, errorType: "exception" };
+    try {
+      const result = await next();
+      outcome = toolSpanOutcome(result);
+      return result;
+    } finally {
+      span.end(outcome);
+      release();
+    }
   });
 
   server.use("mcp:resources/list", async (ctx, next) => {
@@ -492,7 +683,7 @@ export function createSecureMcpServer(
     const uri = ctx.params.uri;
     if (!rbac.canAccessResource(secCtx.role, uri)) {
       const isUnauth = secCtx.role === "unauthenticated";
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: `resource:${uri}`,
@@ -522,7 +713,7 @@ export function createSecureMcpServer(
     const promptName = ctx.params.name;
     if (!rbac.canAccessPrompt(secCtx.role, promptName)) {
       const isUnauth = secCtx.role === "unauthenticated";
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: `prompt:${promptName}`,
@@ -573,6 +764,7 @@ export function createSecureMcpServer(
               policyMode: policy.mode,
               adhocSqlEnabled: policy.adhocSql.enabled,
               tenantIsolationEnabled: policy.tenantIsolation.enabled,
+              ...(secCtx.denialReason ? { denialReason: secCtx.denialReason } : {}),
               notice:
                 secCtx.role === "unauthenticated"
                   ? "Default-deny active: supply valid OAuth or Bearer credentials to access database metadata or query tools."
@@ -676,7 +868,7 @@ export function createSecureMcpServer(
       );
     }
 
-    const rateCheck = dryRunRateLimiter.consumeQuerySlot(
+    const rateCheck = await dryRunRateLimiter.acquire(
       secCtx.principal,
       secCtx.role
     );
@@ -690,6 +882,10 @@ export function createSecureMcpServer(
         query,
         status: "BLOCKED_RATE_LIMIT",
         reason: rateCheck.reason,
+        ruleFired:
+          rateCheck.code === "STORE_UNAVAILABLE"
+            ? "rate_limit_store_unavailable"
+            : "BLOCKED_RATE_LIMIT",
       });
       activeMetrics.incRequest(
         "tools/call",
@@ -768,7 +964,7 @@ export function createSecureMcpServer(
       );
     }
 
-    const rateCheck = queryRateLimiter.consumeQuerySlot(
+    const rateCheck = await queryRateLimiter.acquire(
       secCtx.principal,
       secCtx.role
     );
@@ -782,6 +978,10 @@ export function createSecureMcpServer(
         query,
         status: "BLOCKED_RATE_LIMIT",
         reason: rateCheck.reason,
+        ruleFired:
+          rateCheck.code === "STORE_UNAVAILABLE"
+            ? "rate_limit_store_unavailable"
+            : "BLOCKED_RATE_LIMIT",
       });
       activeMetrics.incRequest(
         "tools/call",
@@ -818,7 +1018,7 @@ export function createSecureMcpServer(
         { requestId, tenantId: secCtx.tenantId }
       );
 
-      queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
+      await queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
       activeMetrics.incRequest(
         "tools/call",
         "execute_analytical_sql",
@@ -884,7 +1084,7 @@ export function createSecureMcpServer(
       return denyToolCall(
         secCtx,
         "get_security_audit_log",
-        "admin",
+        "role with can_read_audit",
         "CALL get_security_audit_log",
         requestId
       );
@@ -928,7 +1128,7 @@ export function createSecureMcpServer(
   async function handleReadCatalogResource(uri: URL, ctx?: any) {
     const secCtx = resolveAuthContext(undefined, ctx);
     if (!rbac.canReadCatalog(secCtx.role)) {
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: "resource:schema://catalog",
@@ -962,7 +1162,7 @@ export function createSecureMcpServer(
   async function handleReadSecurityRulesResource(uri: URL, ctx?: any) {
     const secCtx = resolveAuthContext(undefined, ctx);
     if (!rbac.canAccessResource(secCtx.role, "policy://security-rules")) {
-      auditLogger.log({
+      activeAudit.log({
         principal: secCtx.principal,
         role: secCtx.role,
         tool: "resource:policy://security-rules",
@@ -1137,7 +1337,7 @@ export function createSecureMcpServer(
           );
         }
 
-        const rateCheck = queryRateLimiter.consumeQuerySlot(
+        const rateCheck = await queryRateLimiter.acquire(
           secCtx.principal,
           secCtx.role
         );
@@ -1151,6 +1351,10 @@ export function createSecureMcpServer(
             query: pre.parameterizedSql,
             status: "BLOCKED_RATE_LIMIT",
             reason: rateCheck.reason,
+            ruleFired:
+              rateCheck.code === "STORE_UNAVAILABLE"
+                ? "rate_limit_store_unavailable"
+                : "BLOCKED_RATE_LIMIT",
           });
           activeMetrics.incRequest(
             "tools/call",
@@ -1187,7 +1391,7 @@ export function createSecureMcpServer(
             { requestId, tenantId: secCtx.tenantId }
           );
 
-          queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
+          await queryRateLimiter.recordRows(secCtx.principal, result.rowCount);
           activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
           activeLogger.info({
             event: "template_executed",
@@ -1339,6 +1543,14 @@ Verify that blocked attempts are recorded in the audit log.`,
 
   return {
     server,
+    inflight,
+    rateLimitStore,
+    telemetry,
+    closeResources: async () => {
+      detachAuditSink();
+      await rateLimitStore?.close();
+      await telemetry.shutdown();
+    },
     engine,
     policy,
     rbac,
@@ -1380,16 +1592,21 @@ export const handleReadSecurityRulesResource =
 // ==========================================
 // GRACEFUL SHUTDOWN
 // ==========================================
-let shutdownHookInstalled = false;
-if (!shutdownHookInstalled && process.env.VITEST !== "true") {
-  shutdownHookInstalled = true;
-  const gracefulShutdown = () => {
-    void activeEngine.close().finally(() => {
-      process.exit(0);
+// Used when this module is the entry point (`mcp-use start`). The CLI claims
+// shutdown handling for its own instance, so this default hook stays out of the
+// way there. Deferred so an importing entry point can claim it first.
+if (process.env.VITEST !== "true") {
+  setImmediate(() => {
+    if (isProcessShutdownClaimed()) return;
+    installGracefulShutdown({
+      inflight: defaultInstance.inflight,
+      steps: [
+        { name: "close server", run: () => defaultInstance.server.close() },
+        { name: "close engine", run: () => activeEngine.close() },
+        { name: "close rate-limit store", run: () => defaultInstance.closeResources() },
+      ],
     });
-  };
-  process.once("SIGINT", gracefulShutdown);
-  process.once("SIGTERM", gracefulShutdown);
+  });
 }
 
 const defaultServer: MCPServer = defaultInstance.server;

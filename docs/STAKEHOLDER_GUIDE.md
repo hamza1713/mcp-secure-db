@@ -150,7 +150,7 @@ docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 
 | Signal | Detail |
 | :--- | :--- |
-| Automated tests | Full suite passing across 24 files, TypeScript typecheck clean (verified locally on 26 Nov 2026, Node 24.12) [E:CLAIM-048]. Live PostgreSQL integration suite runs in CI (not re-run for this review). |
+| Automated tests | Full suite passing across 28 files, TypeScript typecheck clean (verified locally on 30 Nov 2026, Node 24.12) [E:CLAIM-048]. The live PostgreSQL integration suite also passes against a local PostgreSQL 17 container and runs in CI. |
 | Adversarial testing | 32-vector public bypass corpus, 32-vector self red-team, 31 PostgreSQL-specific attacks (`DO $$`, `COPY TO PROGRAM`, data-modifying CTEs…). |
 | Differential testing | 80+ queries run through both the validator and real SQLite to prove they never disagree in an unsafe direction. |
 | Fuzzing | 300 seeded random/mutated queries; anything the validator allows must execute safely. |
@@ -199,7 +199,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | # | Gap | Why it matters | Status (26 Nov 2026) |
 | :-: | :--- | :--- | :--- |
 | 1 | **Most recent work was uncommitted.** Phases 1–3 (Postgres WASM validator, templates, policy loader, CLI, RLS, observability, worker pool and their tests) existed only in the working tree. | One disk failure or bad checkout would lose the most valuable half of the project; reviewers on GitHub saw an older version. | ✅ **Fixed** — committed on branch `feat/production-readiness`. Still needs pushing and merging so it shows on GitHub. |
-| 2 | **OAuth was not wired up.** The code read OAuth scopes *if* `ctx.auth` was present, but no OAuth provider was configured, so only static API keys could authenticate. | Enterprises expect SSO (Okta, Entra ID, Auth0) and per-user identity, not shared keys. | ✅ **Fixed** — generic OIDC/JWT provider (`src/security/oauth-provider.ts`) verifies tokens against the IdP's JWKS and maps a role claim and tenant claim to roles/tenants [E:CLAIM-064]. Raw token scopes are no longer trusted for roles unless explicitly enabled. Tested end-to-end with real RS256 tokens against a local JWKS. Not yet tested against a live Okta/Entra/Auth0 tenant. |
+| 2 | **OAuth was not wired up.** The code read OAuth scopes *if* `ctx.auth` was present, but no OAuth provider was configured, so only static API keys could authenticate. | Enterprises expect SSO (Okta, Entra ID, Auth0) and per-user identity, not shared keys. | ✅ **Fixed** — generic OIDC/JWT provider (`src/security/oauth-provider.ts`) verifies tokens against the IdP's JWKS and maps a role claim and tenant claim to roles/tenants [E:CLAIM-064]. Raw token scopes are no longer trusted for roles unless explicitly enabled. Tested end-to-end with real RS256 tokens and against a live Keycloak in CI [E:CLAIM-077]; not yet tested against live Okta, Entra ID or Auth0 tenants. |
 | 3 | **No independent security review.** All tests were written by the author alongside the code (the project says so itself). | A security product must be attacked by someone else before clients trust it. | 🟠 **Partly addressed** — `SECURITY.md` disclosure policy added. The external pentest / code audit itself is still outstanding and cannot be done from inside the project. |
 | 4 | **No LICENSE file**, although the README badge said MIT. | Clients' legal teams cannot adopt code without a license. | ✅ **Fixed** — MIT `LICENSE` added. |
 
@@ -207,10 +207,10 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 
 | # | Gap | Fix |
 | :-: | :--- | :--- |
-| 5 | Rate limiter is in-memory per process — budgets reset on restart and aren't shared across replicas. | Pluggable store (Redis) for limits and row budgets. |
-| 6 | Audit log is a local file written synchronously (`appendFileSync`); no off-box sink. | Async writer + forwarding to SIEM / object storage with WORM retention. |
-| 7 | Fixed three-role model (`public_viewer`, `analyst`, `admin`). | Allow custom roles in the policy file. |
-| 8 | No load/soak testing — benchmarks cover validator latency only. | k6/Artillery tests against Postgres; publish throughput and pool-sizing guidance. |
+| 5 | ~~Rate limiter is in-memory per process — budgets reset on restart and aren't shared across replicas.~~ | ✅ Fixed: optional Redis store shares limits across replicas and fails closed if Redis is down [E:CLAIM-073] [E:CLAIM-074]. |
+| 6 | Audit log is a local file written synchronously (`appendFileSync`). | 🟠 Partly fixed: audit entries and tool-call traces now export over OpenTelemetry to any collector or SIEM [E:CLAIM-076]; an async local writer and immutable remote storage remain open. |
+| 7 | ~~Fixed three-role model (`public_viewer`, `analyst`, `admin`).~~ | ✅ Fixed: custom roles with their own grants, PII access, audit access, rank and rate limits [E:CLAIM-069]. |
+| 8 | ~~No load/soak testing.~~ | ✅ Fixed: k6 load tests against a two-replica stack with published method, results and sizing guidance ([docs/LOAD_TESTING.md](LOAD_TESTING.md)) [E:CLAIM-078]. Next step: profile per-request gateway CPU. |
 | 9 | Secrets come from env vars only. | Support Vault / AWS / GCP secret managers; key rotation for API keys and the audit HMAC key. |
 | 10 | No policy hot-reload. | Reload with validation and atomic rollback (already on the roadmap). |
 
@@ -220,7 +220,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | :-: | :--- | :--- |
 | 11 | Only SQLite and PostgreSQL. Most analytics lives in Snowflake, BigQuery, Redshift, MySQL, Databricks. | Add adapters behind the existing `QueryEngine` interface — biggest commercial unlock. |
 | 12 | ~~Minor doc drift: README §14 said "single serialized SQLite worker" though a 1–8 worker pool exists; Dockerfile's default `CMD` differed from the compose command.~~ | ✅ Fixed — README and Dockerfile now use the CLI entrypoint and describe the worker pool. |
-| 13 | Not published as an npm package or container image; no versioned releases or changelog for users. | Publish `mcp-secure-db` to npm and GHCR with semver tags. |
+| 13 | Not published as an npm package or container image; no versioned releases or changelog for users. | 🟠 Package is now publish-ready and smoke-tested in CI [E:CLAIM-071]; release automation to npm and GHCR is planned. |
 | 14 | No admin UI or audit dashboard. | Optional Grafana dashboard JSON for `/metrics`; simple audit viewer. |
 | 15 | `node:sqlite` is still experimental in Node.js. | Fine for demos; recommend PostgreSQL for production. |
 

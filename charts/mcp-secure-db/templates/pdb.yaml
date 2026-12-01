@@ -1,0 +1,13 @@
+{{- if and .Values.podDisruptionBudget.enabled (include "mcp-secure-db.multiReplica" .) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "mcp-secure-db.fullname" . }}
+  labels:
+    {{- include "mcp-secure-db.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "mcp-secure-db.selectorLabels" . | nindent 6 }}
+{{- end }}

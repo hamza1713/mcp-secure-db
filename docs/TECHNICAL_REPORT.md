@@ -86,7 +86,7 @@ Sensitive columns (`billing_email`, `stripe_customer_id`, `webhook_secret`, `cli
 - Supports verified `mcp-use` OAuth scopes (`db:read:metadata`, `db:execute:analytics`, `db:audit:read`, `db:pii:access`) alongside static demo Bearer tokens [E:CLAIM-013].
 
 ### 3.5 Rate Limiting & Query Budgeting (P4)
-`RateLimiter` enforces in-memory sliding-window request limits and row-budget accounting per principal [E:CLAIM-044]:
+`RateLimiter` enforces sliding-window request limits and row-budget accounting per principal, in process memory or shared through Redis [E:CLAIM-044] [E:CLAIM-073]:
 - `analyst`: 60 queries/minute, 10,000 rows/hour [E:CLAIM-044].
 - `public_viewer`: 30 queries/minute, 2,000 rows/hour [E:CLAIM-044].
 - Exceeded thresholds fail closed with `BLOCKED_RATE_LIMIT` [E:CLAIM-044].

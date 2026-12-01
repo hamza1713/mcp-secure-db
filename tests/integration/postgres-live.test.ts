@@ -151,4 +151,47 @@ describe("Live PostgreSQL Integration Suite (Container Verified)", () => {
       expect(r.untrustedData).toBe(true);
     }
   });
+
+  it("reports connection pool usage for sizing (max, total, idle, waiting)", async () => {
+    const { MetricsRegistry } = await import("../../src/observability/metrics.js");
+    const stats = engine.getPgPoolStats();
+    expect(stats.max).toBe(5);
+    expect(stats.total).toBeGreaterThanOrEqual(1);
+    expect(stats.total).toBeLessThanOrEqual(5);
+    expect(stats.waiting).toBe(0);
+    const metrics = new MetricsRegistry();
+    metrics.setPgPoolStats(stats);
+    expect(metrics.renderPrometheus()).toContain('mcp_secure_db_pg_pool_connections{state="max"} 5');
+  });
+
+  it("audits and counts queries that cannot get a database connection", async () => {
+    const { AuditLogger } = await import("../../src/database/audit.js");
+    const { MetricsRegistry } = await import("../../src/observability/metrics.js");
+    const audit = new AuditLogger({ enablePersistence: false });
+    const metrics = new MetricsRegistry();
+    const tiny = new PostgresQueryEngine({
+      connectionString,
+      statementTimeoutMs: 8000,
+      maxConnections: 1,
+      audit,
+      metrics,
+    });
+    try {
+      await tiny.init();
+      // Hold the only connection
+      const holder = tiny.executeRawForTest("SELECT pg_sleep(5)", "admin");
+      await new Promise((r) => setTimeout(r, 200));
+      await expect(
+        tiny.executeQuery("SELECT id FROM customers", "analyst", "pool-starved")
+      ).rejects.toThrow(/DatabaseUnavailable/);
+      await holder;
+      const entry = audit.getEntries(10).find((e) => e.principal === "pool-starved");
+      expect(entry).toMatchObject({ status: "ERROR", ruleFired: "db_connection_unavailable" });
+      expect(
+        metrics.getCounter("mcp_secure_db_db_connection_failures_total", { engine: "postgres" })
+      ).toBe(1);
+    } finally {
+      await tiny.close();
+    }
+  }, 20000);
 });

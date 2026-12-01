@@ -8,6 +8,8 @@ import {
   POSTGRES_FORBIDDEN_FUNCTION_PREFIXES,
   SQL_LIMITS,
   getAllowedTablesFromMap,
+  DEFAULT_PII_ACCESS_ROLES,
+  roleHasPiiAccess,
 } from "./policy.js";
 
 // Initialize official PostgreSQL WASM parser module once at module load
@@ -93,6 +95,11 @@ export interface PostgresAstValidatorOptions {
   tableMetadata?: Record<string, TableMetadata>;
   piiColumns?: Set<string>;
   piiColumnsByTable?: Record<string, Set<string>>;
+  /**
+   * Roles granted PII access (policy `allow_pii: true`). Defaults to the
+   * legacy demo behaviour, where only `admin` may read PII.
+   */
+  piiAccessRoles?: readonly string[];
 }
 
 interface PgValidationState {
@@ -133,6 +140,7 @@ export class PostgresAstValidator {
   private readonly tableMetadata: Record<string, TableMetadata>;
   private readonly piiColumns: Set<string>;
   private readonly piiColumnsByTable: Record<string, Set<string>>;
+  private readonly piiAccessRoles: readonly string[];
 
   constructor(options: PostgresAstValidatorOptions = {}) {
     this.maxRows = options.maxRows ?? SQL_LIMITS.maxRows;
@@ -159,6 +167,7 @@ export class PostgresAstValidator {
     this.tableMetadata = options.tableMetadata ?? DEFAULT_TABLE_METADATA;
     this.piiColumns = options.piiColumns ?? PII_COLUMNS;
     this.piiColumnsByTable = options.piiColumnsByTable ?? {};
+    this.piiAccessRoles = options.piiAccessRoles ?? DEFAULT_PII_ACCESS_ROLES;
   }
 
   public validate(
@@ -291,11 +300,7 @@ export class PostgresAstValidator {
     const selectStmt = rootStmt.SelectStmt;
     const state: PgValidationState = {
       role,
-      allowedTables: getAllowedTablesFromMap(
-        role,
-        this.roleAllowedTables,
-        [...this.extraAllowedViews]
-      ),
+      allowedTables: getAllowedTablesFromMap(role, this.roleAllowedTables),
       tablesAccessed: new Set<string>(),
       columnsAccessed: new Set<string>(),
       functionsUsed: new Set<string>(),
@@ -449,11 +454,11 @@ export class PostgresAstValidator {
     if (!normalized || normalized === "*") return;
     state.columnsAccessed.add(normalized);
     if (
-      state.role !== "admin" &&
+      !roleHasPiiAccess(state.role, this.piiAccessRoles) &&
       this.isPiiColumn(normalized, localBaseTables)
     ) {
       throw new Error(
-        `Access denied: column '${normalized}' contains sensitive PII and requires admin privileges.`
+        `Access denied: column '${normalized}' contains sensitive PII and requires PII access (allow_pii) for this role.`
       );
     }
   }
@@ -607,7 +612,7 @@ export class PostgresAstValidator {
       }
     }
 
-    if (hasWildcard && state.role !== "admin") {
+    if (hasWildcard && !roleHasPiiAccess(state.role, this.piiAccessRoles)) {
       const candidateTables = new Set<string>([
         ...localBaseTables,
         ...state.tablesAccessed,
@@ -1082,7 +1087,7 @@ export class PostgresAstValidator {
         : [];
       for (const f of fields) {
         if (f?.A_Star) {
-          if (state.role !== "admin") {
+          if (!roleHasPiiAccess(state.role, this.piiAccessRoles)) {
             throw new Error(
               `Wildcard column reference '*' inside expressions is prohibited for role '${state.role}'.`
             );

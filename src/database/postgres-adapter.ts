@@ -1,5 +1,6 @@
 import pg from "pg";
 const { Pool } = pg;
+import type { PgPoolStats } from "./query-engine.js";
 import {
   QueryExecutionResult,
   TableMetadata,
@@ -13,6 +14,7 @@ import {
   getAllowedTablesFromMap,
   PII_COLUMNS,
   SQL_LIMITS,
+  roleHasPiiAccess,
 } from "../security/policy.js";
 import {
   enforceResultPolicy,
@@ -24,7 +26,7 @@ import {
   IntrospectedTable,
   ResolvedPolicy,
 } from "../policy/loader.js";
-import { auditLogger } from "./audit.js";
+import { AuditLogger, auditLogger } from "./audit.js";
 import { QueryTimeoutError } from "./engine.js";
 import {
   ExecutionContextOptions,
@@ -34,7 +36,7 @@ import {
 } from "./query-engine.js";
 import { disambiguateColumnNames } from "./row-utils.js";
 import { TenantContextRequiredError } from "../security/template-engine.js";
-import { metricsRegistry } from "../observability/metrics.js";
+import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
 
 const SAFE_PG_IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -65,12 +67,16 @@ export interface PostgresSecureAdapterOptions {
   allowedSchemas?: string[];
   roleTableAllowlist?: Record<UserRole, readonly string[]>;
   policy?: ResolvedPolicy;
+  /** Audit sink for this engine (defaults to the process-wide logger). */
+  audit?: AuditLogger;
+  /** Metrics registry for this engine (defaults to the process-wide registry). */
+  metrics?: MetricsRegistry;
 }
 
 export const DEFAULT_POSTGRES_OPTIONS: Required<
   Omit<
     PostgresSecureAdapterOptions,
-    "connectionString" | "password" | "ssl" | "policy"
+    "connectionString" | "password" | "ssl" | "policy" | "audit" | "metrics"
   >
 > = {
   host: "127.0.0.1",
@@ -116,7 +122,7 @@ export class PostgresQueryEngine implements QueryEngine {
   private readonly options: Required<
     Omit<
       PostgresSecureAdapterOptions,
-      "connectionString" | "password" | "ssl" | "policy"
+      "connectionString" | "password" | "ssl" | "policy" | "audit" | "metrics"
     >
   > & {
     connectionString?: string;
@@ -124,6 +130,8 @@ export class PostgresQueryEngine implements QueryEngine {
     ssl?: boolean | object;
   };
   private readonly policy: ResolvedPolicy;
+  private readonly audit: AuditLogger;
+  private readonly metrics: MetricsRegistry;
   private tableMetadata: Record<string, TableMetadata>;
   private piiColumnsByTable: Record<string, Set<string>>;
   private allPiiColumns: Set<string>;
@@ -152,6 +160,8 @@ export class PostgresQueryEngine implements QueryEngine {
     }
 
     this.policy = options.policy ?? buildDefaultDemoPolicy("postgres");
+    this.audit = options.audit ?? auditLogger;
+    this.metrics = options.metrics ?? metricsRegistry;
 
     this.options = {
       connectionString: options.connectionString,
@@ -178,9 +188,12 @@ export class PostgresQueryEngine implements QueryEngine {
         DEFAULT_POSTGRES_OPTIONS.roleTableAllowlist,
     };
 
-    // Validate custom PG roles from policy against identifier injection
-    for (const roleKey of ["public_viewer", "analyst", "admin"] as const) {
-      const pgRole = this.policy.roles[roleKey].pgRole;
+    // Validate every policy role's PostgreSQL role against identifier injection
+    for (const [roleKey, roleDef] of Object.entries(this.policy.roles)) {
+      const pgRole = roleDef.pgRole;
+      if (!pgRole && roleDef.tables.length === 0 && roleDef.views.length === 0) {
+        continue; // role grants nothing on this engine
+      }
       if (!SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
         throw new Error(
           `ConfigurationError: invalid PostgreSQL role identifier '${pgRole}'.`
@@ -225,9 +238,9 @@ export class PostgresQueryEngine implements QueryEngine {
     this.pool = new Pool(poolConfig);
     // Prevent idle backend disconnects from emitting an unhandled 'error' event that crashes Node
     this.pool.on("error", (err) => {
-      auditLogger.log({
+      this.audit.log({
         principal: "postgres-pool",
-        role: "admin",
+        role: "system",
         tool: "postgres_pool",
         query: "IDLE_CLIENT_ERROR",
         status: "ERROR",
@@ -247,6 +260,7 @@ export class PostgresQueryEngine implements QueryEngine {
       tableMetadata: this.tableMetadata,
       piiColumns: this.allPiiColumns,
       piiColumnsByTable: this.piiColumnsByTable,
+      piiAccessRoles: this.policy.piiAccessRoles,
     });
   }
 
@@ -326,8 +340,49 @@ export class PostgresQueryEngine implements QueryEngine {
     }
 
     if (this.policy.mode === "file") {
+      await this.verifyRoleMemberships();
       await this.introspectSchema();
     }
+  }
+
+  /**
+   * Fails startup unless the gateway's database user can SET ROLE into the
+   * pg_role of every policy role that is granted tables or views.
+   */
+  private async verifyRoleMemberships(): Promise<void> {
+    const needed = [
+      ...new Set(
+        Object.values(this.policy.roles)
+          .filter((r) => r.tables.length > 0 || r.views.length > 0)
+          .map((r) => r.pgRole)
+      ),
+    ];
+    if (needed.length === 0) return;
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query<{ rolname: string; member: boolean }>(
+        "SELECT rolname, pg_has_role(current_user, oid, 'MEMBER') AS member FROM pg_roles WHERE rolname = ANY($1::text[])",
+        [needed]
+      );
+      const ok = new Set(rows.filter((r) => r.member).map((r) => r.rolname));
+      const missing = needed.filter((n) => !ok.has(n));
+      if (missing.length > 0) {
+        throw new Error(
+          `ConfigurationError: the gateway database user is not a member of PostgreSQL role(s) ${missing.join(", ")}. Create them and run GRANT <role> TO <gateway user>.`
+        );
+      }
+    } finally {
+      client.release();
+    }
+  }
+
+  public getPgPoolStats(): PgPoolStats {
+    return {
+      max: this.options.maxConnections,
+      total: this.pool.totalCount,
+      idle: this.pool.idleCount,
+      waiting: this.pool.waitingCount,
+    };
   }
 
   public async healthCheck(): Promise<boolean> {
@@ -351,7 +406,14 @@ export class PostgresQueryEngine implements QueryEngine {
   public buildSessionInitSql(
     role: Exclude<UserRole, "unauthenticated">
   ): string[] {
-    const pgRole = this.policy.roles[role]?.pgRole ?? PG_ROLE_FOR[role];
+    const pgRole =
+      (Object.hasOwn(this.policy.roles, role) ? this.policy.roles[role].pgRole : "") ||
+      (Object.hasOwn(PG_ROLE_FOR, role) ? PG_ROLE_FOR[role] : "");
+    if (!pgRole || !SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
+      throw new Error(
+        `ConfigurationError: role '${role}' has no valid PostgreSQL role (pg_role).`
+      );
+    }
     const quotedSchemas = this.options.allowedSchemas
       .map((s) => `"${s}"`)
       .join(", ");
@@ -434,7 +496,7 @@ export class PostgresQueryEngine implements QueryEngine {
     execCtx?: ExecutionContextOptions
   ): Promise<QueryExecutionResult> {
     if (role === "unauthenticated") {
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -445,7 +507,7 @@ export class PostgresQueryEngine implements QueryEngine {
         reason:
           "Unauthenticated query execution denied by default-deny policy.",
       });
-      metricsRegistry.incBlock("rbac", role, "BLOCKED_AUTH");
+      this.metrics.incBlock("rbac", role, "BLOCKED_AUTH");
       throw new Error(
         "AuthenticationRequired: unauthenticated callers cannot execute database queries."
       );
@@ -453,10 +515,10 @@ export class PostgresQueryEngine implements QueryEngine {
 
     if (
       this.policy.tenantIsolation.requireTenantId &&
-      role !== "admin" &&
+      !this.policy.tenantBypassRoles.includes(role) &&
       !execCtx?.tenantId
     ) {
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -466,7 +528,7 @@ export class PostgresQueryEngine implements QueryEngine {
         reason:
           "TenantContextRequired: policy requires a verified tenantId for non-admin queries.",
       });
-      metricsRegistry.incBlock("tenant_isolation", role, "BLOCKED_AUTH");
+      this.metrics.incBlock("tenant_isolation", role, "BLOCKED_AUTH");
       throw new TenantContextRequiredError(
         "TenantContextRequired: policy requires a verified tenantId for non-admin queries."
       );
@@ -474,10 +536,10 @@ export class PostgresQueryEngine implements QueryEngine {
 
     const valStart = performance.now();
     const validation = this.validateQuery(sql, role);
-    metricsRegistry.observeValidationDurationMs(performance.now() - valStart);
+    this.metrics.observeValidationDurationMs(performance.now() - valStart);
 
     if (!validation.valid || !validation.sanitizedSql) {
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -487,7 +549,7 @@ export class PostgresQueryEngine implements QueryEngine {
         status: "BLOCKED_AST",
         reason: validation.error,
       });
-      metricsRegistry.incBlock("ast", role, "BLOCKED_AST");
+      this.metrics.incBlock("ast", role, "BLOCKED_AST");
       throw new Error(`SQLValidationError: ${validation.error}`);
     }
 
@@ -514,7 +576,7 @@ export class PostgresQueryEngine implements QueryEngine {
     execCtx?: ExecutionContextOptions
   ): Promise<QueryExecutionResult> {
     if (role === "unauthenticated") {
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -524,7 +586,7 @@ export class PostgresQueryEngine implements QueryEngine {
         status: "BLOCKED_AUTH",
         reason: "Unauthenticated template execution denied by default-deny policy.",
       });
-      metricsRegistry.incBlock("rbac", role, "BLOCKED_AUTH");
+      this.metrics.incBlock("rbac", role, "BLOCKED_AUTH");
       throw new Error(
         "AuthenticationRequired: unauthenticated callers cannot execute database queries."
       );
@@ -532,10 +594,10 @@ export class PostgresQueryEngine implements QueryEngine {
 
     if (
       this.policy.tenantIsolation.requireTenantId &&
-      role !== "admin" &&
+      !this.policy.tenantBypassRoles.includes(role) &&
       !execCtx?.tenantId
     ) {
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -545,7 +607,7 @@ export class PostgresQueryEngine implements QueryEngine {
         reason:
           "TenantContextRequired: policy requires a verified tenantId for non-admin queries.",
       });
-      metricsRegistry.incBlock("tenant_isolation", role, "BLOCKED_AUTH");
+      this.metrics.incBlock("tenant_isolation", role, "BLOCKED_AUTH");
       throw new TenantContextRequiredError(
         "TenantContextRequired: policy requires a verified tenantId for non-admin queries."
       );
@@ -577,7 +639,33 @@ export class PostgresQueryEngine implements QueryEngine {
     execCtx?: ExecutionContextOptions
   ): Promise<QueryExecutionResult> {
     const startTime = performance.now();
-    const client = await this.pool.connect();
+    let client: pg.PoolClient;
+    try {
+      client = await this.pool.connect();
+    } catch (err: any) {
+      // No connection available (pool exhausted or database unreachable). Audit
+      // it like any other failed execution so the record has no gaps.
+      this.audit.log({
+        requestId: execCtx?.requestId,
+        principal,
+        role,
+        tenantId: execCtx?.tenantId,
+        tool: toolName,
+        query: sqlToRun,
+        status: "ERROR",
+        ruleFired: "db_connection_unavailable",
+        executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100,
+        reason: `No PostgreSQL connection available: ${err?.message ?? err}`,
+      });
+      this.metrics.incCounter(
+        "mcp_secure_db_db_connection_failures_total",
+        "Queries that failed because no database connection was available (pool exhausted or database unreachable).",
+        { engine: "postgres" }
+      );
+      throw new Error(
+        `DatabaseUnavailable: no PostgreSQL connection available (${err?.message ?? err}). Retry the request.`
+      );
+    }
 
     try {
       const [beginCmd, ...restSessionCmds] = this.buildSessionInitSql(role);
@@ -601,7 +689,7 @@ export class PostgresQueryEngine implements QueryEngine {
       });
       const executionTimeMs =
         Math.round((performance.now() - queryStart) * 100) / 100;
-      metricsRegistry.observeExecutionDurationMs(executionTimeMs);
+      this.metrics.observeExecutionDurationMs(executionTimeMs);
 
       const columns = disambiguateColumnNames(res.fields.map((f) => f.name));
       const rows = res.rows.map((rowArr) => {
@@ -615,12 +703,13 @@ export class PostgresQueryEngine implements QueryEngine {
       // Layer 5: Result-level PII fail-closed check
       enforceResultPolicy({
         role,
+        allowPii: roleHasPiiAccess(role, this.policy.piiAccessRoles),
         columns,
         rows,
         extraSensitiveSubstrings: this.policy.pii.extraSensitiveSubstrings,
       });
 
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -631,7 +720,7 @@ export class PostgresQueryEngine implements QueryEngine {
         executionTimeMs,
         rowCount: rows.length,
       });
-      metricsRegistry.addRowsReturned(role, toolName, rows.length);
+      this.metrics.addRowsReturned(role, toolName, rows.length);
 
       return {
         query: sqlToRun,
@@ -660,7 +749,7 @@ export class PostgresQueryEngine implements QueryEngine {
         Math.round((performance.now() - startTime) * 100) / 100;
 
       if (err.code === "57014") {
-        auditLogger.log({
+        this.audit.log({
           requestId: execCtx?.requestId,
           principal,
           role,
@@ -671,14 +760,14 @@ export class PostgresQueryEngine implements QueryEngine {
           executionTimeMs,
           reason: `PostgreSQL statement_timeout (${this.options.statementTimeoutMs}ms) exceeded.`,
         });
-        metricsRegistry.incBlock("timeout", role, "TIMEOUT");
+        this.metrics.incBlock("timeout", role, "TIMEOUT");
         throw new QueryTimeoutError(
           `QueryTimeoutError: PostgreSQL statement_timeout (${this.options.statementTimeoutMs}ms) exceeded.`
         );
       }
 
       if (err.code === "42501" || err.code === "25006") {
-        auditLogger.log({
+        this.audit.log({
           requestId: execCtx?.requestId,
           principal,
           role,
@@ -689,14 +778,14 @@ export class PostgresQueryEngine implements QueryEngine {
           executionTimeMs,
           reason: `PostgreSQL database authorization failure: ${err.message}`,
         });
-        metricsRegistry.incBlock("authorizer", role, "BLOCKED_AUTHORIZER");
+        this.metrics.incBlock("authorizer", role, "BLOCKED_AUTHORIZER");
         throw new Error(
           `DatabaseAuthorizationDenied: PostgreSQL rejected query (${err.message})`
         );
       }
 
       if (err instanceof SecurityResultPolicyViolation) {
-        auditLogger.log({
+        this.audit.log({
           requestId: execCtx?.requestId,
           principal,
           role,
@@ -707,11 +796,11 @@ export class PostgresQueryEngine implements QueryEngine {
           executionTimeMs,
           reason: err.message,
         });
-        metricsRegistry.incBlock("result_policy", role, "BLOCKED_RESULT_POLICY");
+        this.metrics.incBlock("result_policy", role, "BLOCKED_RESULT_POLICY");
         throw err;
       }
 
-      auditLogger.log({
+      this.audit.log({
         requestId: execCtx?.requestId,
         principal,
         role,
@@ -739,23 +828,18 @@ export class PostgresQueryEngine implements QueryEngine {
 
   public getTables(role: UserRole = "unauthenticated") {
     if (role === "unauthenticated") return [];
-    const allowed = getAllowedTablesFromMap(
-      role,
-      this.options.roleTableAllowlist,
-      this.policy.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, this.options.roleTableAllowlist);
     return Object.values(this.tableMetadata)
       .filter(
         (tbl) =>
-          allowed.has(tbl.name.toLowerCase()) &&
-          (role === "admin" || !tbl.adminOnly)
+          allowed.has(tbl.name.toLowerCase())
       )
       .map((tbl) => ({
         name: tbl.name,
         description: tbl.description,
         rowCount: tbl.rowCount,
         columns: tbl.columns
-          .filter((c) => role === "admin" || !c.isPII)
+          .filter((c) => roleHasPiiAccess(role, this.policy.piiAccessRoles) || !c.isPII)
           .map((c) => c.name),
       }));
   }
@@ -765,19 +849,14 @@ export class PostgresQueryEngine implements QueryEngine {
     role: UserRole = "unauthenticated"
   ): TableSchemaInfo | null {
     if (role === "unauthenticated") return null;
-    const allowed = getAllowedTablesFromMap(
-      role,
-      this.options.roleTableAllowlist,
-      this.policy.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, this.options.roleTableAllowlist);
     const normalized = tableName.toLowerCase();
     if (!allowed.has(normalized)) return null;
     const table = this.tableMetadata[normalized];
     if (!table) return null;
-    if (table.adminOnly && role !== "admin") return null;
 
     const visibleColumns = table.columns
-      .filter((c) => role === "admin" || !c.isPII)
+      .filter((c) => roleHasPiiAccess(role, this.policy.piiAccessRoles) || !c.isPII)
       .map((c) => ({
         name: c.name,
         type: c.type,
@@ -786,7 +865,7 @@ export class PostgresQueryEngine implements QueryEngine {
         hidden: false,
       }));
     const redactedPiiColumnCount =
-      role === "admin" ? 0 : table.columns.filter((c) => c.isPII).length;
+      roleHasPiiAccess(role, this.policy.piiAccessRoles) ? 0 : table.columns.filter((c) => c.isPII).length;
 
     return {
       name: table.name,
@@ -801,17 +880,12 @@ export class PostgresQueryEngine implements QueryEngine {
     role: UserRole
   ): Record<string, FilteredCatalogEntry> {
     if (role === "unauthenticated") return {};
-    const allowed = getAllowedTablesFromMap(
-      role,
-      this.options.roleTableAllowlist,
-      this.policy.extraAllowedViews
-    );
+    const allowed = getAllowedTablesFromMap(role, this.options.roleTableAllowlist);
     return Object.fromEntries(
       Object.entries(this.tableMetadata)
         .filter(
           ([name, meta]) =>
-            allowed.has(name.toLowerCase()) &&
-            (role === "admin" || !meta.adminOnly)
+            allowed.has(name.toLowerCase())
         )
         .map(([name, meta]) => [
           name,
@@ -820,7 +894,7 @@ export class PostgresQueryEngine implements QueryEngine {
             description: meta.description,
             rowCount: meta.rowCount,
             columns: meta.columns
-              .filter((col) => role === "admin" || !col.isPII)
+              .filter((col) => roleHasPiiAccess(role, this.policy.piiAccessRoles) || !col.isPII)
               .map((col) => ({
                 name: col.name,
                 type: col.type,
@@ -828,7 +902,7 @@ export class PostgresQueryEngine implements QueryEngine {
                 description: col.description,
               })),
             redactedPiiColumnCount:
-              role === "admin"
+              roleHasPiiAccess(role, this.policy.piiAccessRoles)
                 ? 0
                 : meta.columns.filter((col) => col.isPII).length,
           },

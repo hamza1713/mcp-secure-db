@@ -1,0 +1,181 @@
+{{- include "mcp-secure-db.validate" . }}
+{{- $secretName := include "mcp-secure-db.secretName" . }}
+{{- $policyCM := include "mcp-secure-db.policyConfigMap" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mcp-secure-db.fullname" . }}
+  labels:
+    {{- include "mcp-secure-db.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "mcp-secure-db.selectorLabels" . | nindent 6 }}
+  {{- if .Values.audit.persistence.enabled }}
+  strategy:
+    # A ReadWriteOnce audit volume cannot attach to old and new pods at once.
+    type: Recreate
+  {{- end }}
+  template:
+    metadata:
+      annotations:
+        {{- if .Values.policy.content }}
+        checksum/policy: {{ .Values.policy.content | sha256sum }}
+        {{- end }}
+        {{- if and .Values.secrets.values (not .Values.secrets.existingSecret) }}
+        checksum/secret: {{ toJson .Values.secrets.values | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "mcp-secure-db.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "mcp-secure-db.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      # Pre-stop delay + drain timeout + margin, so in-flight calls finish.
+      terminationGracePeriodSeconds: {{ add .Values.config.shutdownDelaySeconds .Values.config.drainTimeoutSeconds 10 }}
+      containers:
+        - name: gateway
+          image: {{ include "mcp-secure-db.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The image has no ENTRYPOINT, so `args` alone would replace its CMD.
+          command:
+            - node
+            - dist/cli.js
+          args:
+            - --config
+            - {{ include "mcp-secure-db.policyPath" . | quote }}
+            - --transport
+            - http
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: NODE_ENV
+              value: {{ .Values.config.nodeEnv | quote }}
+            - name: MCP_SECURE_DB_LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
+            - name: MCP_SECURE_DB_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: MCP_SECURE_DB_AUDIT_PATH
+              value: {{ .Values.audit.path | quote }}
+            - name: MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS
+              value: {{ .Values.config.shutdownDelaySeconds | quote }}
+            - name: MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS
+              value: {{ .Values.config.drainTimeoutSeconds | quote }}
+            - name: MCP_SECURE_DB_METRICS_PUBLIC
+              value: {{ .Values.config.metricsPublic | quote }}
+            - name: MCP_SECURE_DB_OTEL_ENABLED
+              value: {{ .Values.config.otel.enabled | quote }}
+            - name: MCP_SECURE_DB_OTEL_INCLUDE_SQL
+              value: {{ .Values.config.otel.includeSql | quote }}
+            {{- with .Values.rateLimit.store }}
+            - name: MCP_SECURE_DB_RATE_LIMIT_STORE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.engine }}
+            - name: MCP_SECURE_DB_ENGINE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.oauthIssuer }}
+            - name: MCP_SECURE_DB_OAUTH_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $secretName }}
+            {{- range $key := list "DATABASE_URL" "MCP_SECURE_DB_API_KEYS" "MCP_SECURE_DB_AUDIT_HMAC_KEY" "MCP_SECURE_DB_METRICS_TOKEN" "MCP_SECURE_DB_REDIS_URL" "MCP_SECURE_DB_REDIS_KEY_SECRET" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $key }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ dir .Values.audit.path }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if $policyCM }}
+            - name: policy
+              mountPath: /etc/mcp-secure-db
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.audit.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.audit.persistence.existingClaim | default (printf "%s-audit" (include "mcp-secure-db.fullname" .)) }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if $policyCM }}
+        - name: policy
+          configMap:
+            name: {{ $policyCM }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
