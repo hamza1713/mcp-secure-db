@@ -134,7 +134,7 @@ scripts/                   claims-lint.ts, verify-deps.ts, eval-injection/ (Clau
 tests/                     Unit tests (vitest); tests/integration/ needs PostgreSQL, Redis, Keycloak (CI);
                            tests/helpers/local-oauth.ts signs JWTs against a local JWKS
 examples/policies/         Example policies incl. agents.policy.yaml and phase2-controls.policy.yaml
-docker/, deploy/ (Helm), load/ (k6), bench/ (results JSON)
+docker/, charts/mcp-secure-db/ (Helm), load/ (k6), bench/ (results JSON)
 docs/                      CLAIMS, REFERENCE, THREAT_MODEL, DECISIONS, LOAD_TESTING, OAUTH_IDP_SETUP, RELEASING ...
 ```
 
