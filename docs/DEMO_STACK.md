@@ -62,3 +62,7 @@ Unauthenticated calls refused; identity and tenant taken from the token; a certi
 - `MCP_SECURE_DB_POLICY_PATH` is set as well as `--config`, because the gateway module builds its default server from that variable when it loads.
 - The token helper uses Keycloak's password grant with a demo-only client (`mcp-demo-cli`). Do not use that grant in production; real MCP clients should use the authorization code flow.
 - Run on a laptop for demos and development only. It is not a production deployment; use the Helm chart for that.
+
+## Connecting real clients
+
+`pnpm demo:connect <user>` prints configuration for Claude Desktop, Claude Code and other MCP clients; `pnpm demo:clients` checks official MCP SDK sessions over HTTP and over the stdio bridge. See [CONNECTING_CLIENTS.md](CONNECTING_CLIENTS.md) and [E2E_CHECKLIST.md](E2E_CHECKLIST.md).

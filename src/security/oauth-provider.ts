@@ -13,6 +13,8 @@
  */
 import {
   createJwtVerifier,
+  OAuthError,
+  OAuthErrorCode,
   oauthCustomProvider,
   type OAuthAuthInfo,
   type OAuthProvider,
@@ -281,22 +283,74 @@ export function mapClaimsToIdentity(
   };
 }
 
+/** Error description returned when the identity provider cannot be reached to verify a token. */
+export const IDP_UNAVAILABLE_DESCRIPTION =
+  "The identity provider could not be reached to verify the access token. The request was not processed; retry shortly.";
+
+/**
+ * True when token verification failed because the identity provider could not be
+ * reached or answered badly (signing-key fetch timed out, connection refused, non-200
+ * or unparseable key set) rather than because the token itself is wrong.
+ */
+export function isIdentityProviderUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { name?: string; code?: string; message?: string; cause?: unknown };
+  if (e.code === "ERR_JWKS_TIMEOUT" || e.name === "JWKSTimeout") return true;
+  if (e.name === "AbortError" || e.name === "TimeoutError") return true;
+  if (e.name === "TypeError" && /fetch failed/i.test(e.message ?? "")) return true;
+  if (e.code === "ERR_JOSE_GENERIC" && /JSON Web Key Set|Expected 200 OK/i.test(e.message ?? "")) return true;
+  const cause = e.cause as { code?: string } | undefined;
+  return Boolean(cause?.code && /^(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_)/.test(cause.code));
+}
+
+type TokenVerifier = ReturnType<typeof createJwtVerifier>;
+
+/**
+ * Gives identity-provider outages a clear answer. Without this, the MCP SDK answers any
+ * non-OAuth error with a bare `500 {"error":"server_error","error_description":"Internal
+ * Server Error"}`. With it, the 500 says the identity provider could not be reached and
+ * `onUnavailable` lets the gateway log and count it. (The SDK maps OAuth errors to
+ * 401/403/500/400 only, and mcp-use mounts that check before any gateway middleware, so
+ * a 503 is not reachable without replacing mcp-use's listener.) Bad tokens keep their
+ * 401; anything else is rethrown unchanged. Either way the request is refused.
+ */
+export function withIdentityProviderErrors(
+  verifier: TokenVerifier,
+  onUnavailable?: (error: unknown) => void
+): TokenVerifier {
+  return {
+    async verifyAccessToken(token: string) {
+      try {
+        return await verifier.verifyAccessToken(token);
+      } catch (error) {
+        if (error instanceof OAuthError || !isIdentityProviderUnavailable(error)) throw error;
+        onUnavailable?.(error);
+        throw new OAuthError(OAuthErrorCode.ServerError, IDP_UNAVAILABLE_DESCRIPTION);
+      }
+    },
+  };
+}
+
 /** Builds the `mcp-use` OAuth provider from a validated configuration. */
 export function createSecureDbOAuthProvider(
-  config: SecureDbOAuthConfig
+  config: SecureDbOAuthConfig,
+  hooks: { onIdentityProviderUnavailable?: (error: unknown) => void } = {}
 ): OAuthProvider<SecureDbOAuthUser> {
   return oauthCustomProvider<SecureDbOAuthUser>({
     ...(config.resourceUrl ? { resource: config.resourceUrl } : {}),
     scopesSupported: Object.values(ROLE_SCOPE),
     resourceName: "mcp-secure-db",
     createTokenVerifier: (resource) =>
-      createJwtVerifier({
-        issuer: config.issuer,
-        jwksUrl: new URL(config.jwksUrl),
-        resource,
-        ...(config.audience ? { audience: config.audience } : {}),
-        algorithms: config.algorithms,
-      }),
+      withIdentityProviderErrors(
+        createJwtVerifier({
+          issuer: config.issuer,
+          jwksUrl: new URL(config.jwksUrl),
+          resource,
+          ...(config.audience ? { audience: config.audience } : {}),
+          algorithms: config.algorithms,
+        }),
+        hooks.onIdentityProviderUnavailable
+      ),
     oauthMetadata: {
       issuer: config.issuer,
       authorization_endpoint: config.authorizationEndpoint,

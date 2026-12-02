@@ -27,6 +27,9 @@ tenant_isolation:
 
 rate_limiting:
   store: redis
+  # A laptop running the whole stack (and sometimes a local model) can stall a Redis
+  # call past the 1 s default; calls still fail closed if Redis does not answer in 3 s.
+  command_timeout_seconds: 3
 
 adhoc_sql:
   enabled: true

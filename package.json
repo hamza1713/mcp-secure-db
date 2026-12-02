@@ -59,7 +59,10 @@
     "demo:up": "tsx scripts/demo.ts up",
     "demo:down": "tsx scripts/demo.ts down",
     "demo:token": "tsx scripts/demo.ts token",
+    "demo:connect": "tsx scripts/demo.ts connect",
     "demo:smoke": "tsx scripts/demo-smoke.ts",
+    "demo:clients": "tsx scripts/demo-mcp-clients.ts",
+    "agent": "tsx scripts/secure-db-agent.ts",
     "test": "pnpm run build:cli && vitest run && pnpm run claims:lint && pnpm run deps:verify",
     "typecheck": "tsc --noEmit",
     "seed:company": "tsx scripts/seed-company-db.ts",
@@ -86,6 +89,7 @@
   "devDependencies": {
     "@anthropic-ai/sdk": "1.14.0",
     "@google/genai": "2.32.0",
+    "@modelcontextprotocol/client": "2.3.1",
     "@types/node": "22.20.5",
     "@types/pg": "8.23.1",
     "tsx": "4.23.15",

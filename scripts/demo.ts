@@ -8,6 +8,9 @@
  * Users and passwords are demo-only values from docker/demo/keycloak/realm-demo.json.
  */
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const COMPOSE = ["compose", "-f", "docker-compose.demo.yml"];
 const KEYCLOAK = "http://localhost:8080/realms/demo";
@@ -75,9 +78,87 @@ Demo users (password: <user>-demo-password)
   user   role      tenant         purpose
 ${rows}
 
+Connect an MCP client:           pnpm demo:connect alice
 Get a token for an MCP client:   pnpm demo:token alice
 Stop and delete everything:      pnpm demo:down
 `);
+}
+
+/** Where Claude Desktop keeps claude_desktop_config.json on this machine (first existing wins). */
+function claudeDesktopConfigPath(): string {
+  const home = os.homedir();
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const local = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+    const dataRoot = path.join(local, "Claude-Data");
+    if (fs.existsSync(dataRoot)) {
+      for (const d of fs.readdirSync(dataRoot)) candidates.push(path.join(dataRoot, d, "claude_desktop_config.json"));
+    }
+    candidates.push(path.join(process.env.APPDATA ?? path.join(home, "AppData", "Roaming"), "Claude", "claude_desktop_config.json"));
+  } else if (process.platform === "darwin") {
+    candidates.push(path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"));
+  } else {
+    candidates.push(path.join(home, ".config", "Claude", "claude_desktop_config.json"));
+  }
+  return candidates.find((c) => fs.existsSync(c)) ?? candidates[candidates.length - 1];
+}
+
+function bridgeServer(user: string) {
+  return {
+    command: "node",
+    args: [path.resolve("scripts/mcp-http-bridge.mjs"), "--url", `${GATEWAY}/mcp`, "--demo-user", user],
+  };
+}
+
+function printConnect(user: string): void {
+  const name = `secure-db-${user}`;
+  const stdio = { mcpServers: { [name]: bridgeServer(user) } };
+  const http = {
+    mcpServers: {
+      [name]: { type: "http", url: `${GATEWAY}/mcp`, headers: { Authorization: "Bearer ${MCP_SECURE_DB_TOKEN}" } },
+    },
+  };
+  console.log(`
+Connect an MCP client to the demo stack as '${user}' (${USERS[user].role}, ${USERS[user].tenant}).
+
+1) Claude Desktop (stdio bridge; renews the token itself)
+   Config file: ${claudeDesktopConfigPath()}
+   Merge this in, or run: pnpm demo:connect ${user} --write-claude-desktop
+${JSON.stringify(stdio, null, 2)}
+   Then quit Claude Desktop completely and start it again.
+
+2) Claude Code
+   claude mcp add ${name} -- node "${path.resolve("scripts/mcp-http-bridge.mjs")}" --url ${GATEWAY}/mcp --demo-user ${user}
+   or over HTTP with a token (valid 8 hours in the demo realm):
+   claude mcp add --transport http ${name} ${GATEWAY}/mcp --header "Authorization: Bearer <pnpm demo:token ${user}>"
+
+3) Cursor, VS Code, Windsurf and other clients with an mcpServers config
+   stdio: the same JSON as for Claude Desktop.
+   HTTP (set MCP_SECURE_DB_TOKEN from: pnpm demo:token ${user}):
+${JSON.stringify(http, null, 2)}
+
+4) Your own bot or RAG app: see scripts/secure-db-agent.ts and docs/CONNECTING_CLIENTS.md
+`);
+}
+
+function writeClaudeDesktop(user: string): number {
+  const file = claudeDesktopConfigPath();
+  let config: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    const raw = fs.readFileSync(file, "utf8");
+    config = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const backup = `${file}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    fs.copyFileSync(file, backup);
+    console.log(`Backed up ${file}\n      to ${backup}`);
+  } else {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  }
+  const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
+  servers[`secure-db-${user}`] = bridgeServer(user);
+  config.mcpServers = servers;
+  fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+  console.log(`Added MCP server 'secure-db-${user}' to ${file}.\nQuit Claude Desktop completely and start it again to load it.`);
+  return 0;
 }
 
 async function main(): Promise<number> {
@@ -101,8 +182,17 @@ async function main(): Promise<number> {
     case "token":
       process.stdout.write(`${await token(arg ?? "alice")}\n`);
       return 0;
+    case "connect": {
+      const user = arg && !arg.startsWith("--") ? arg : "alice";
+      if (!USERS[user]) throw new Error(`Unknown demo user '${user}'. Use one of: ${Object.keys(USERS).join(", ")}.`);
+      if (process.argv.includes("--write-claude-desktop")) return writeClaudeDesktop(user);
+      printConnect(user);
+      return 0;
+    }
     default:
-      console.error("Usage: tsx scripts/demo.ts <up|down|info|token [alice|carol|bob|admin]>");
+      console.error(
+        "Usage: tsx scripts/demo.ts <up|down|info|token [user]|connect [user] [--write-claude-desktop]>"
+      );
       return 2;
   }
 }
