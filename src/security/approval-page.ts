@@ -227,7 +227,10 @@ export function securityHeaders(): Record<string, string> {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy": `default-src 'none'; style-src '${PAGE_CSS_HASH}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
-    "referrer-policy": "no-referrer",
+    // Not "no-referrer": with it, browsers send `Origin: null` on the page's own form
+    // posts, and the same-origin check below refuses every Approve/Deny click.
+    // "same-origin" still sends nothing to other sites.
+    "referrer-policy": "same-origin",
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "cross-origin-opener-policy": "same-origin",

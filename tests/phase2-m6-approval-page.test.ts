@@ -249,7 +249,9 @@ describe("approval page end to end", () => {
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).not.toContain("unsafe-inline");
     expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    // same-origin, not no-referrer: browsers send `Origin: null` on form posts under
+    // no-referrer, which the page's own origin check refuses (found in a real browser).
+    expect(res.headers.get("referrer-policy")).toBe("same-origin");
   });
 
   it("links held requests to the page; a second person approves there and the retry runs once", async () => {
@@ -314,6 +316,8 @@ describe("approval page end to end", () => {
 
     expect((await decideForm(bob, { ...fields, csrf: "forged" })).status).toBe(403);
     expect((await decideForm(bob, fields, { origin: "https://evil.example" })).status).toBe(403);
+    // Sandboxed frames and no-referrer contexts send an opaque origin; never accept it.
+    expect((await decideForm(bob, fields, { origin: "null" })).status).toBe(403);
     expect((await decideForm(bob, fields, {})).status).toBe(403);
     // Another session's CSRF token does not fit this session.
     const other = await signIn({ ...bobClaims, jti: "second-session" });
