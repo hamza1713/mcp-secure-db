@@ -464,6 +464,37 @@ All tools accept an optional `token` argument for clients that cannot set HTTP h
 | :--- | :--- |
 | `schema://catalog` | Role-filtered schema catalog. Rejects unauthenticated reads and hides admin-only tables and PII columns for non-admins [E:CLAIM-016] |
 | `policy://security-rules` | Human-readable summary of the active security policy |
+| `examples://queries` | The templates the caller's role may run, certified ones first, with owner, parameters and sample questions with their arguments. Listed only for roles that can run at least one template |
+
+### Curated context: descriptions and certified queries
+
+Agents answer better when the schema explains itself. Two optional policy features provide that:
+
+```yaml
+catalog:
+  tables:
+    orders:
+      description: "Revenue means SUM(total_amount) over orders whose status is not 'cancelled'."
+      columns:
+        total_amount: "Order value in USD after discounts. Exclude cancelled orders."
+
+templates:
+  - name: monthly_revenue
+    description: "Monthly order count and revenue from a start date"
+    allowed_roles: [analyst]
+    certified: true            # reviewed by a data owner
+    owner: Finance Analytics   # who is accountable for the definition
+    examples:                  # sample questions, shown to agents
+      - question: "What was our monthly revenue this year?"
+        arguments: { since: "2026-01-01" }
+    sql: ...
+```
+
+- **Description precedence** in `schema://catalog`, `list_tables` and `describe_table`: the policy `catalog`, then database comments (PostgreSQL `COMMENT ON TABLE/COLUMN`, read at introspection), then seed metadata, then generated text.
+- A column a role cannot see is left out with its description, whichever source the description came from.
+- `--validate-policy` rejects a catalog entry for a table no role is granted, and an example argument that is not a template parameter.
+- A certified template's tool description reads `... [Certified; owner: ...; allowed roles: ...] Example questions: "..."`. Uncertified templates keep `[Parameterized Safe Template; ...]`.
+- Database comments are shown to agents as metadata, outside the untrusted-data markers that wrap rows. Only the table owner (or a superuser) can set them, so treat them like the policy: review them. See the threat model.
 
 ### Prompts
 

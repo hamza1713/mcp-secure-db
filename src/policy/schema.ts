@@ -262,6 +262,14 @@ export const TemplateParameterSchema = z
   })
   .strict();
 
+/** A natural-language question a template answers, with the arguments to pass. */
+export const TemplateExampleSchema = z
+  .object({
+    question: z.string().min(4).max(300),
+    arguments: z.record(z.string(), z.union([z.string().max(500), z.number(), z.boolean()])).default({}),
+  })
+  .strict();
+
 export const TemplateDefinitionSchema = z
   .object({
     name: z
@@ -288,6 +296,37 @@ export const TemplateDefinitionSchema = z
           ),
         TemplateParameterSchema
       )
+      .default({}),
+    /** Reviewed by a data owner; shown to agents as certified. Default false. */
+    certified: z.boolean().default(false),
+    /** Person or team accountable for the template's definition. */
+    owner: z.string().min(1).max(100).optional(),
+    /** Sample questions this template answers, shown to agents. */
+    examples: z.array(TemplateExampleSchema).max(10).default([]),
+  })
+  .strict();
+
+const CatalogTableSchema = z
+  .object({
+    description: z.string().min(1).max(1000).optional(),
+    columns: z
+      .record(
+        z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid column name in catalog"),
+        z.string().min(1).max(500)
+      )
+      .default({}),
+  })
+  .strict();
+
+/**
+ * Business descriptions served to agents in the catalog and describe_table. They take
+ * precedence over database comments, which take precedence over generated text.
+ * Columns a role cannot see are never shown to it, descriptions included.
+ */
+export const CatalogPolicySchema = z
+  .object({
+    tables: z
+      .record(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table name in catalog"), CatalogTableSchema)
       .default({}),
   })
   .strict();
@@ -458,6 +497,7 @@ export const PolicyFileSchema = z
       transforms: {},
     }),
     templates: z.array(TemplateDefinitionSchema).max(100).default([]),
+    catalog: CatalogPolicySchema.optional(),
     agent_identity: AgentIdentityPolicySchema.optional(),
     approvals: ApprovalsPolicySchema.optional(),
     aggregates: AggregatesPolicySchema.optional(),
@@ -484,6 +524,32 @@ export const PolicyFileSchema = z
         });
       }
       names.add(t.name);
+      t.examples.forEach((ex, j) => {
+        for (const arg of Object.keys(ex.arguments)) {
+          if (!Object.hasOwn(t.parameters, arg)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["templates", i, "examples", j, "arguments", arg],
+              message: `Example argument '${arg}' is not a parameter of template '${t.name}'`,
+            });
+          }
+        }
+      });
+    }
+    if (doc.catalog) {
+      const granted = new Set<string>();
+      for (const role of Object.values(doc.roles)) {
+        for (const t of [...role.tables, ...role.views]) granted.add(t.toLowerCase());
+      }
+      for (const table of Object.keys(doc.catalog.tables)) {
+        if (!granted.has(table.toLowerCase())) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["catalog", "tables", table],
+            message: `Catalog describes '${table}', which no role is granted (check the name)`,
+          });
+        }
+      }
     }
     const declared = new Set<string>([
       ...BUILTIN_ROLE_NAMES,

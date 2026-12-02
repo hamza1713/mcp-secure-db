@@ -16,6 +16,7 @@ import {
   validationRateLimiter,
 } from "./security/rate-limiter.js";
 import { ResolvedPolicy, assertGrantsRegistered } from "./policy/loader.js";
+import type { TemplatePolicy } from "./policy/schema.js";
 import {
   bindTemplateParameters,
   buildDummyValidationSql,
@@ -192,6 +193,48 @@ function buildRoleToolsForPolicy(policy: ResolvedPolicy): Record<UserRole, strin
   return map as Record<UserRole, string[]>;
 }
 
+/** Tool description for a template: its text, certification and owner, and sample questions. */
+function templateToolDescription(t: TemplatePolicy): string {
+  const tags = [
+    t.certified ? "Certified" : "Parameterized Safe Template",
+    ...(t.owner ? [`owner: ${t.owner}`] : []),
+    `allowed roles: ${t.allowed_roles.join(", ")}`,
+  ];
+  const examples = t.examples.length
+    ? ` Example questions: ${t.examples.map((e) => `"${e.question}"`).join("; ")}.`
+    : "";
+  return `${t.description} [${tags.join("; ")}]${examples}`;
+}
+
+/** The templates a grant may call, as served by the examples://queries resource. */
+function examplesForGrant(policy: ResolvedPolicy, grantKey: string, visibleTools: readonly string[]) {
+  const grant = policy.grants[grantKey];
+  if (!grant) return [];
+  const visible = new Set(visibleTools);
+  return policy.templates
+    .filter((t) => t.allowed_roles.includes(grant.baseRole) && visible.has(t.name))
+    .sort((a, b) => Number(b.certified) - Number(a.certified) || a.name.localeCompare(b.name))
+    .map((t) => ({
+      tool: t.name,
+      description: t.description,
+      certified: t.certified,
+      ...(t.owner ? { owner: t.owner } : {}),
+      parameters: Object.fromEntries(
+        Object.entries(t.parameters).map(([name, p]) => [
+          name,
+          {
+            type: p.type,
+            required: p.required,
+            ...(p.description ? { description: p.description } : {}),
+            ...(p.enum ? { enum: p.enum } : {}),
+            ...(p.default !== undefined ? { default: p.default } : {}),
+          },
+        ])
+      ),
+      examples: t.examples.map((e) => ({ question: e.question, arguments: e.arguments })),
+    }));
+}
+
 /** Resources, prompts and ranks per grant key, derived from the policy's capabilities. */
 function buildRoleAccessForPolicy(policy: ResolvedPolicy): {
   roleResources: Record<string, string[]>;
@@ -203,6 +246,9 @@ function buildRoleAccessForPolicy(policy: ResolvedPolicy): {
   const roleRanks: Record<string, number> = {};
   for (const [key, grant] of Object.entries(policy.grants)) {
     roleResources[key] = ["schema://catalog", "policy://security-rules"];
+    if (policy.templates.some((t) => t.allowed_roles.includes(grant.baseRole))) {
+      roleResources[key].push("examples://queries");
+    }
     rolePrompts[key] = [];
     if (policy.adhocSql.allowedRoles.includes(grant.baseRole)) {
       rolePrompts[key].push("executive_analytics");
@@ -2025,6 +2071,32 @@ export function createSecureMcpServer(
     };
   }
 
+  async function handleReadExamplesResource(uri: URL, ctx?: any) {
+    const secCtx = resolveAuthContext(undefined, ctx);
+    const grant = grantOf(secCtx);
+    if (!rbac.canAccessResource(grant, "examples://queries")) {
+      throw new Error("RBACPermissionDenied: not authorized to read examples://queries.");
+    }
+    const queries = examplesForGrant(policy, grant, rbac.toolsFor(grant));
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify(
+            {
+              notice:
+                "Queries you may run, with sample questions. Prefer a certified query when one answers the question; call it as a tool with the arguments shown.",
+              queries,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+
   async function handleReadSecurityRulesResource(uri: URL, ctx?: any) {
     const secCtx = resolveAuthContext(undefined, ctx);
     if (!rbac.canAccessResource(grantOf(secCtx), "policy://security-rules")) {
@@ -2254,7 +2326,7 @@ export function createSecureMcpServer(
     server.tool(
       {
         name: tmplName,
-        description: `${pre.definition.description} [Parameterized Safe Template; allowed roles: ${pre.definition.allowed_roles.join(", ")}]`,
+        description: templateToolDescription(pre.definition),
         inputSchema: pre.inputSchema,
       },
       async (rawArgs: Record<string, unknown>, ctx?: any) => {
@@ -2430,6 +2502,18 @@ export function createSecureMcpServer(
     },
     handleReadCatalogResource
   );
+
+  if (policy.templates.length > 0) {
+    server.resource(
+      {
+        name: "example-queries",
+        uri: "examples://queries",
+        description:
+          "Certified and other approved queries you may run, with sample questions and arguments (filtered to your role)",
+      },
+      handleReadExamplesResource
+    );
+  }
 
   server.resource(
     {

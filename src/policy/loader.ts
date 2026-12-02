@@ -30,6 +30,8 @@ import {
 export interface IntrospectedColumn {
   name: string;
   type: string;
+  /** Database comment on the column (PostgreSQL COMMENT ON COLUMN), if any. */
+  description?: string;
 }
 
 export interface IntrospectedTable {
@@ -376,6 +378,22 @@ export interface ResolvedPolicy {
   };
   templates: TemplatePolicy[];
   seedTableMetadata: Record<string, TableMetadata>;
+  /** Policy-authored descriptions (lowercase table and column names). */
+  catalog: ResolvedCatalog;
+}
+
+export interface ResolvedCatalog {
+  tables: Record<string, { description?: string; columns: Record<string, string> }>;
+}
+
+function resolveCatalog(doc: { tables: Record<string, { description?: string; columns: Record<string, string> }> } | undefined): ResolvedCatalog {
+  const tables: ResolvedCatalog["tables"] = {};
+  for (const [name, entry] of Object.entries(doc?.tables ?? {})) {
+    const columns: Record<string, string> = {};
+    for (const [col, text] of Object.entries(entry.columns)) columns[col.toLowerCase()] = text;
+    tables[name.toLowerCase()] = { ...(entry.description ? { description: entry.description } : {}), columns };
+  }
+  return { tables };
 }
 
 const DEFAULT_PG_ROLE_MAP: Record<BuiltinRole, string> = {
@@ -656,6 +674,7 @@ export function resolvePolicyObject(
     },
     templates: doc.templates,
     seedTableMetadata: {},
+    catalog: resolveCatalog(doc.catalog),
   };
 }
 
@@ -770,6 +789,7 @@ export function buildDefaultDemoPolicy(
     },
     templates: [],
     seedTableMetadata: { ...seedMeta },
+    catalog: { tables: {} },
   };
 }
 
@@ -777,6 +797,11 @@ export function buildDefaultDemoPolicy(
  * Classifies live-introspected database tables using policy default-deny table lists,
  * explicit per-table PII declarations, and compiled PII regex auto-taggers.
  */
+function nonEmpty(text: string | null | undefined): string | undefined {
+  const t = text?.trim();
+  return t ? t : undefined;
+}
+
 export function classifyTableMetadataWithPolicy(
   introspectedTables: readonly IntrospectedTable[],
   policy: ResolvedPolicy
@@ -812,6 +837,7 @@ export function classifyTableMetadataWithPolicy(
     const seedColsByName = new Map(
       (seedTable?.columns ?? []).map((c) => [c.name.toLowerCase(), c])
     );
+    const curated = policy.catalog.tables[lowerTable];
 
     const columns: ColumnMetadata[] = rawTable.columns.map((col) => {
       const lowerCol = col.name.toLowerCase();
@@ -833,7 +859,10 @@ export function classifyTableMetadataWithPolicy(
         name: col.name,
         type: col.type || seedCol?.type || "TEXT",
         isPII,
+        // Precedence: policy catalog, database comment, seed data, generated text.
         description:
+          curated?.columns[lowerCol] ??
+          nonEmpty(col.description) ??
           seedCol?.description ??
           (isPII
             ? `Restricted PII column (${col.type || "TEXT"})`
@@ -848,7 +877,8 @@ export function classifyTableMetadataWithPolicy(
     tableMetadata[lowerTable] = {
       name: lowerTable,
       description:
-        rawTable.description ??
+        curated?.description ??
+        nonEmpty(rawTable.description) ??
         seedTable?.description ??
         `Authorized ${policy.engine.type} relation '${lowerTable}'`,
       adminOnly: !nonAdminTables.has(lowerTable),
