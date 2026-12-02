@@ -368,8 +368,12 @@ export class PostgresQueryEngine implements QueryEngine {
     if (this.policy.mode === "file") {
       await this.verifyRoleMemberships();
       await this.introspectSchema();
+      this.catalogLoaded = true;
     }
   }
+
+  /** True once init() has introspected the live schema for a policy file. */
+  private catalogLoaded = false;
 
   /**
    * Fails startup unless the gateway's database user can SET ROLE into the
@@ -577,6 +581,12 @@ export class PostgresQueryEngine implements QueryEngine {
       throw new TenantContextRequiredError(
         "TenantContextRequired: policy requires a verified tenantId for non-admin queries."
       );
+    }
+
+    // Policy-backed engines validate against the live catalog: load it before
+    // the first query (as the SQLite engine does), or every table is refused.
+    if (this.policy.mode === "file" && !this.catalogLoaded) {
+      await this.init();
     }
 
     const valStart = performance.now();

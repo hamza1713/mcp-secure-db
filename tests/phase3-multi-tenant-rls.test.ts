@@ -309,6 +309,9 @@ describe("Phase 3: Multi-Tenant Isolation (RBAC, :ctx.* Templates & PostgreSQL R
     // Mock the pg.Pool connect() client to verify exact SQL + parameter ordering inside transaction
     const recordedCalls: Array<{ sql: string; values?: unknown[] }> = [];
     let released = false;
+    // The catalog comes from seedTableMetadata above, so skip live introspection
+    // and record only the query transaction.
+    (pgEngine as any).catalogLoaded = true;
     (pgEngine as any).pool = {
       connect: async () => ({
         query: async (q: any, vals?: unknown[]) => {
