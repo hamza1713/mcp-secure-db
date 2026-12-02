@@ -154,6 +154,19 @@ describe("PostgreSQL insertion point", () => {
     expect(ok.violationReason).toBeUndefined();
     expect(ok.sanitizedQuery).toContain(`COUNT(DISTINCT "c"."id") AS ${GROUP_SIZE_COLUMN} FROM customers c WHERE plan <> 'from'`);
   });
+
+  // PostgreSQL 18 parse trees carry list byte offsets (rexpr_list_start/end,
+  // list_start/end) that shift with the insertion; they must not cause a refusal.
+  it.each([
+    ["an IN list", "SELECT COUNT(*) AS n FROM api_usage WHERE customer_id IN (1, 2)"],
+    ["an IN list with GROUP BY", "SELECT endpoint, SUM(request_count) AS t FROM api_usage WHERE customer_id IN (1, 2, 3) GROUP BY endpoint"],
+    ["an ARRAY literal", "SELECT COUNT(*) AS n FROM api_usage WHERE customer_id = ANY (ARRAY[1, 2])"],
+  ])("accepts %s in WHERE", (_label, sql) => {
+    const r = v.validate(sql, "analyst");
+    expect(r.violationReason).toBeUndefined();
+    expect(r.groupSizeColumn).toBe(GROUP_SIZE_COLUMN);
+    expect(r.sanitizedQuery).toContain(`COUNT(DISTINCT "api_usage"."customer_id") AS ${GROUP_SIZE_COLUMN} FROM api_usage WHERE`);
+  });
 });
 
 describe("end to end (SQLite)", () => {

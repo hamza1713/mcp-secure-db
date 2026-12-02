@@ -70,6 +70,22 @@ const ALLOWED_SQL_VALUE_FUNCTIONS = new Set([
 const ALLOWED_JOIN_COMPARATORS = new Set(["=", "<", "<=", ">", ">="]);
 
 /**
+ * Byte-offset fields in libpg-query (PostgreSQL 18) parse trees. They carry
+ * positions only, so tree comparisons ignore them; PostgreSQL 18 added
+ * rexpr_list_start/end (IN lists) and list_start/end (ARRAY[...]) next to location.
+ */
+const PG_POSITION_FIELDS = new Set([
+  "location",
+  "rexpr_list_start",
+  "rexpr_list_end",
+  "list_start",
+  "list_end",
+  "name_location",
+  "stmt_location",
+  "stmt_len",
+]);
+
+/**
  * Standard SQL syntax forms (EXTRACT, TRIM, SUBSTRING ... FROM ...) that
  * PostgreSQL's official grammar desugars into `pg_catalog.<fn>` calls in the AST.
  */
@@ -1211,7 +1227,7 @@ export class PostgresAstValidator {
     if (Array.isArray(node)) return node.map((i) => this.stripPgLocations(i));
     const cleaned: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(node)) {
-      if (k === "location") continue;
+      if (PG_POSITION_FIELDS.has(k)) continue;
       cleaned[k] = this.stripPgLocations(v);
     }
     return cleaned;
