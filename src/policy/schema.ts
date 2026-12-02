@@ -366,6 +366,12 @@ export const EnginePolicySchema = z
       .default(["public"]),
     statement_timeout_ms: z.number().int().min(100).max(60000).default(5000),
     max_connections: z.number().int().min(1).max(100).default(10),
+    /**
+     * PostgreSQL: switch into each role's pg_role per query (default). false = one
+     * read-only login for every query, for teams that cannot create roles; role
+     * differences are then enforced by the gateway only.
+     */
+    role_switching: z.boolean().default(true),
     worker_pool_size: z.number().int().min(1).max(8).default(1),
     ssl: z
       .union([
@@ -462,6 +468,7 @@ export const PolicyFileSchema = z
       allowed_schemas: ["public"],
       statement_timeout_ms: 5000,
       max_connections: 10,
+      role_switching: true,
       worker_pool_size: 1,
     }),
     tenant_isolation: TenantIsolationPolicySchema.default({
@@ -641,7 +648,7 @@ export const PolicyFileSchema = z
         }
       }
     });
-    if (doc.engine.type === "postgres") {
+    if (doc.engine.type === "postgres" && doc.engine.role_switching) {
       for (const [name, role] of Object.entries(doc.roles)) {
         if (!(BUILTIN_ROLE_NAMES as readonly string[]).includes(name) && !role.pg_role) {
           ctx.addIssue({

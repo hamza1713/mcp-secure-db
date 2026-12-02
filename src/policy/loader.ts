@@ -313,6 +313,8 @@ export interface ResolvedPolicy {
     allowedSchemas: string[];
     statementTimeoutMs: number;
     maxConnections: number;
+    /** PostgreSQL: SET LOCAL ROLE per query (true) or one read-only login (false). */
+    roleSwitching: boolean;
     workerPoolSize: number;
     ssl?: boolean | { rejectUnauthorized?: boolean };
   };
@@ -612,6 +614,7 @@ export function resolvePolicyObject(
       allowedSchemas: doc.engine.allowed_schemas.map((s) => s.toLowerCase()),
       statementTimeoutMs: doc.engine.statement_timeout_ms,
       maxConnections: doc.engine.max_connections,
+      roleSwitching: doc.engine.role_switching,
       workerPoolSize: doc.engine.worker_pool_size,
       ssl: doc.engine.ssl,
     },
@@ -743,6 +746,7 @@ export function buildDefaultDemoPolicy(
       allowedSchemas: ["public"],
       statementTimeoutMs: engineType === "postgres" ? 3000 : 5000,
       maxConnections: 10,
+      roleSwitching: true,
       workerPoolSize: 1,
     },
     tenantIsolation: {

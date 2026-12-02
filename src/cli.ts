@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import dotenv from "dotenv";
 dotenv.config({ quiet: true });
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { parseArgs } from "node:util";
@@ -36,6 +37,19 @@ Options:
   --verify-audit [path]      Cryptographically verify SHA-256 / HMAC-SHA256 hash chain of an audit JSONL file, then exit
   --audit-path <path>        Explicit audit JSONL path for --verify-audit (defaults to $MCP_SECURE_DB_AUDIT_PATH or ./data/audit.jsonl)
   --include-rotated          With --verify-audit, also verify every retained rotated segment and the links between them
+  --init                     Connect to an existing PostgreSQL database and write a draft policy
+                             (mcp-secure-db.policy.yaml) and a least-privilege setup script
+                             (mcp-secure-db.setup.sql). Reads catalog metadata only.
+  --doctor                   Check that the database login is safe for the gateway (cannot write,
+                             own or create anything; not a superuser), then exit (1 if not safe)
+  --database-url <url>       Connection for --init / --doctor (default: $DATABASE_URL)
+  --schemas <a,b>            Schemas for --init / --doctor (default: public, or the policy's)
+  --mode <roles|single-login>  roles: per-role read-only database roles (default);
+                             single-login: one read-only login for every role
+  --sample-pii               With --init, also sample up to 200 values per text column to spot
+                             emails, phone and card numbers (reads real data)
+  --out-dir <dir>            With --init, where to write the files (default: current directory)
+  --force                    With --init, overwrite existing files
   --version                 Show version
   --help                     Show this help message
 `);
@@ -70,6 +84,14 @@ async function main(): Promise<void> {
       "audit-path": { type: "string" },
       "include-rotated": { type: "boolean", default: false },
       offline: { type: "boolean", default: false },
+      init: { type: "boolean", default: false },
+      doctor: { type: "boolean", default: false },
+      "database-url": { type: "string" },
+      schemas: { type: "string" },
+      mode: { type: "string" },
+      "sample-pii": { type: "boolean", default: false },
+      "out-dir": { type: "string" },
+      force: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", short: "v", default: false },
     },
@@ -106,6 +128,10 @@ async function main(): Promise<void> {
       `[mcp-secure-db] Unexpected positional argument(s): ${positionals.join(" ")}\n`
     );
     process.exit(1);
+  }
+
+  if (values.init || values.doctor) {
+    process.exit(await runInitOrDoctor(values));
   }
 
   const transport = (values.transport || "http").toLowerCase();
@@ -455,3 +481,122 @@ main().catch((err) => {
   process.stderr.write(`[mcp-secure-db] Fatal error: ${err.message}\n`);
   process.exit(1);
 });
+
+
+/** `--init` and `--doctor`: read-only work against an existing PostgreSQL database. */
+async function runInitOrDoctor(values: Record<string, string | boolean | undefined>): Promise<number> {
+  const fail = (msg: string) => {
+    process.stderr.write(`[mcp-secure-db] ${msg}\n`);
+    return 1;
+  };
+  if (values.init && values.doctor) return fail("Use --init or --doctor, not both.");
+  const configPath = (values.config as string | undefined) ?? process.env.MCP_SECURE_DB_POLICY_PATH?.trim();
+  const policy = values.doctor && configPath ? loadPolicyFromFile(configPath) : undefined;
+  if (policy && policy.engine.type !== "postgres") {
+    return fail("--doctor checks PostgreSQL logins; this policy uses the sqlite engine.");
+  }
+  const url =
+    (values["database-url"] as string | undefined) ??
+    (policy ? process.env[policy.engine.connectionStringEnv] : undefined) ??
+    process.env.DATABASE_URL;
+  if (!url) return fail(`--${values.init ? "init" : "doctor"} needs --database-url <url> or DATABASE_URL.`);
+
+  const modeFlag =
+    (values.mode as string | undefined) ?? (policy ? (policy.engine.roleSwitching ? "roles" : "single-login") : "roles");
+  if (modeFlag !== "roles" && modeFlag !== "single-login") return fail(`--mode must be roles or single-login (got '${modeFlag}').`);
+  const mode = modeFlag === "single-login" ? "single_login" : "roles";
+  const schemas = values.schemas
+    ? String(values.schemas).split(",").map((x) => x.trim()).filter(Boolean)
+    : policy?.engine.allowedSchemas ?? ["public"];
+  if (!schemas.length || schemas.some((x) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(x))) {
+    return fail("--schemas must be a comma-separated list of schema names.");
+  }
+
+  const { default: pgLib } = await import("pg");
+  const { checkPostgresLogin, formatLoginReport } = await import("./database/pg-login-check.js");
+  const client = new pgLib.Client({
+    connectionString: url,
+    ...(policy?.engine.ssl !== undefined ? { ssl: policy.engine.ssl } : {}),
+  });
+  try {
+    await client.connect();
+  } catch (err: any) {
+    return fail(`Could not connect to the database: ${String(err?.message ?? err)}`);
+  }
+  try {
+    // Everything below only reads; the transaction makes the database enforce that.
+    await client.query("BEGIN READ ONLY");
+    if (values.doctor) {
+      const targetRoles = policy
+        ? [
+            ...new Set(
+              Object.values(policy.roles)
+                .filter((r) => r.tables.length > 0 || r.views.length > 0)
+                .map((r) => r.pgRole)
+                .filter(Boolean)
+            ),
+          ]
+        : [];
+      if (mode === "roles" && !policy) {
+        process.stderr.write("[mcp-secure-db] Tip: pass --config <policy> so --doctor also checks the roles the policy switches into.\n");
+      }
+      const report = await checkPostgresLogin(client, { schemas, mode, targetRoles });
+      process.stdout.write(`${formatLoginReport(report)}\n`);
+      return report.ok ? 0 : 1;
+    }
+
+    const { runInit } = await import("./database/pg-init.js");
+    const outDir = path.resolve((values["out-dir"] as string | undefined) ?? process.cwd());
+    const policyFile = path.join(outDir, "mcp-secure-db.policy.yaml");
+    const sqlFile = path.join(outDir, "mcp-secure-db.setup.sql");
+    if (!values.force) {
+      const existing = [policyFile, sqlFile].filter((f) => fs.existsSync(f));
+      if (existing.length) return fail(`Not overwriting ${existing.join(" and ")}; pass --force to replace.`);
+    }
+    const result = await runInit(client, {
+      schemas,
+      mode,
+      samplePii: Boolean(values["sample-pii"]),
+      connectionStringEnv: "DATABASE_URL",
+      generatedAt: new Date().toISOString().slice(0, 10),
+    });
+    const login = await checkPostgresLogin(client, { schemas, mode, targetRoles: [] });
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(policyFile, result.policyYaml);
+    fs.writeFileSync(sqlFile, result.setupSql);
+
+    const views = result.tables.filter((t) => t.kind === "view").length;
+    const pii = result.tables.flatMap((t) => t.columns.filter((c) => c.pii).map((c) => `${t.name}.${c.name}`));
+    const gatewayUser = mode === "roles" ? "mcp_gateway" : "mcp_readonly";
+    process.stdout.write(
+      [
+        `Connected to '${result.database}' as '${result.user}' (read-only transaction).`,
+        `Found ${result.tables.length - views} tables and ${views} views in ${schemas.join(", ")}; ${pii.length} personal-data column(s) flagged${
+          pii.length ? `: ${pii.slice(0, 8).join(", ")}${pii.length > 8 ? ", ..." : ""}` : ""
+        }.`,
+        ...(result.skipped.length ? [`Skipped ${result.skipped.length}: ${result.skipped.map((x) => `${x.name} (${x.reason})`).join("; ")}.`] : []),
+        "",
+        "Wrote:",
+        `  ${policyFile}   draft policy: review roles and personal data`,
+        `  ${sqlFile}   setup script: run once as the database owner`,
+        "",
+        login.ok
+          ? `Login '${result.user}' passed the safety check; it can run the gateway as is.`
+          : `Login '${result.user}' is fine for --init but NOT for running the gateway (it can write, own or create objects).`,
+        "",
+        "Next:",
+        "  1. Review the policy (personal data, which roles see which tables).",
+        `  2. Run the setup script as the database owner, choosing a password for ${gatewayUser}.`,
+        `  3. Check the new login:   mcp-secure-db --doctor --config ${path.basename(policyFile)}   (with DATABASE_URL set to the ${gatewayUser} login)`,
+        `  4. Start the gateway:     mcp-secure-db --config ${path.basename(policyFile)}`,
+        "",
+      ].join("\n")
+    );
+    return 0;
+  } catch (err: any) {
+    return fail(String(err?.message ?? err));
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+    await client.end().catch(() => {});
+  }
+}

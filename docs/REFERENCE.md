@@ -241,6 +241,27 @@ sequenceDiagram
 
 Database-side roles with column grants provide a second enforcement point independent of the AST validator [E:CLAIM-043]. Role and grant definitions live in [`docker/postgres/init/02-roles.sql`](../docker/postgres/init/02-roles.sql).
 
+#### Connecting an existing database: `--init` and `--doctor`
+
+- `mcp-secure-db --init --database-url <url> [--schemas a,b] [--mode roles|single-login] [--sample-pii] [--out-dir dir] [--force]`
+  - Reads catalog metadata only, inside a `READ ONLY` transaction.
+  - Writes `mcp-secure-db.policy.yaml`, a draft to review: every table and view, columns that look like personal data flagged by name, analyst without personal data, admin with it.
+  - Writes `mcp-secure-db.setup.sql`, the least-privilege roles and a gateway login for the DBA to run. It never grants write access.
+  - `--sample-pii` also reads up to 200 values per text column to spot emails, card numbers (Luhn) and phone numbers. It reads real data, so it is off by default.
+  - Tables whose names need quoting, and duplicate names across schemas, are listed and left out.
+- `mcp-secure-db --doctor [--config policy] [--database-url <url>]` checks the database login and exits non-zero when it is unsafe. It fails when the login:
+  - is a superuser, bypasses row-level security, or has replication or create-role rights;
+  - is a member of `pg_write_all_data` or of the server file or program roles;
+  - owns tables in the allowed schemas;
+  - can insert, update, delete or truncate in them;
+  - can create objects in them.
+
+  In roles mode, every role the policy switches into must exist, be granted to the login, and be read-only. It warns when `default_transaction_read_only` is off, when the login inherits its roles' privileges, when it is a member of `pg_read_all_data`, and in single-login mode.
+- **The PostgreSQL engine runs the same check at startup with a policy file and refuses to start on any failure.**
+- `engine.role_switching: false` (single-login mode) is for teams that cannot create roles. The gateway connects with one read-only login and does not run `SET LOCAL ROLE`, so custom roles need no `pg_role`. The database then enforces only what that login can read: read-only access, its own grants, and row-level security if configured. Differences between policy roles (tables, personal data) are enforced by the gateway alone. Prefer per-role database roles when possible.
+
+Step-by-step guide: [CONNECT_YOUR_DATABASE.md](CONNECT_YOUR_DATABASE.md).
+
 ### 4.5 Demo data model
 
 ```mermaid
