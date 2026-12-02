@@ -138,7 +138,8 @@ describe("Live PostgreSQL masking and minimum group size", () => {
       expect(body.columns).toEqual(["endpoint", "total"]);
       expect(body.rows.map((row: any) => row.endpoint)).toEqual(["/v1/database/query", "/v1/inference/agent"]);
       expect(body.suppressedGroups).toBe(1);
-      expect(JSON.stringify(body)).not.toContain("__mcp_group_size");
+      // The hidden count is removed from the output (the echoed query still shows the rewrite).
+      expect(JSON.stringify(body.rows)).not.toContain("__mcp_group_size");
     });
 
     it("suppresses a whole-table aggregate over too few entities", async () => {
