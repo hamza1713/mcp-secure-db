@@ -79,14 +79,19 @@ describe("Live PostgreSQL masking and minimum group size", () => {
     const r = await callTool(inst, "execute_analytical_sql", { query }, key);
     return { r, body: r.isError ? null : JSON.parse(r.content[0].text) };
   };
+  /** Runs a query that must succeed; on failure the assertion shows the server's error text. */
+  const ok = async (query: string, key: string) => {
+    const { r, body } = await run(query, key);
+    expect(r.isError ? r.content[0].text : "ok").toBe("ok");
+    return body;
+  };
 
   describe("masking (M3)", () => {
     it("returns masked emails and per-tenant tokens, never raw values", async () => {
-      const { r, body } = await run(
+      const body = await ok(
         "SELECT id, name, billing_email, stripe_customer_id FROM customers ORDER BY id",
         "pg-masked-a"
       );
-      expect(r.isError).toBeUndefined();
       expect(body.rowCount).toBe(5);
       expect(body.rows[0].billing_email).toBe("b***@acme.example.com");
       for (const row of body.rows) {
@@ -97,9 +102,9 @@ describe("Live PostgreSQL masking and minimum group size", () => {
       expect(JSON.stringify(body.rows)).not.toContain("billing@acme");
 
       // Same value, same tenant: stable token. Different tenant: different token.
-      const { body: again } = await run("SELECT id, stripe_customer_id FROM customers ORDER BY id", "pg-masked-a");
+      const again = await ok("SELECT id, stripe_customer_id FROM customers ORDER BY id", "pg-masked-a");
       expect(again.rows[0].stripe_customer_id).toBe(body.rows[0].stripe_customer_id);
-      const { body: other } = await run("SELECT id, stripe_customer_id FROM customers ORDER BY id", "pg-masked-b");
+      const other = await ok("SELECT id, stripe_customer_id FROM customers ORDER BY id", "pg-masked-b");
       expect(other.rows[0].stripe_customer_id).not.toBe(body.rows[0].stripe_customer_id);
     });
 
@@ -118,7 +123,7 @@ describe("Live PostgreSQL masking and minimum group size", () => {
     it("still blocks PII for a role that did not opt in, even with a privileged pg_role", async () => {
       const { r } = await run("SELECT name, billing_email FROM customers", "pg-plain");
       expect(r.isError).toBe(true);
-      const { body } = await run("SELECT id, name FROM customers ORDER BY id", "pg-plain");
+      const body = await ok("SELECT id, name FROM customers ORDER BY id", "pg-plain");
       expect(body.rowCount).toBe(5);
     });
   });
@@ -126,11 +131,10 @@ describe("Live PostgreSQL masking and minimum group size", () => {
   describe("minimum group size (M4)", () => {
     it("withholds groups covering fewer than min_group_size entities", async () => {
       // Distinct customers per endpoint: inference 5, database 3, embeddings 2.
-      const { r, body } = await run(
+      const body = await ok(
         "SELECT endpoint, SUM(request_count) AS total FROM api_usage GROUP BY endpoint ORDER BY endpoint",
         "pg-analyst"
       );
-      expect(r.isError).toBeUndefined();
       expect(body.columns).toEqual(["endpoint", "total"]);
       expect(body.rows.map((row: any) => row.endpoint)).toEqual(["/v1/database/query", "/v1/inference/agent"]);
       expect(body.suppressedGroups).toBe(1);
@@ -138,14 +142,14 @@ describe("Live PostgreSQL masking and minimum group size", () => {
     });
 
     it("suppresses a whole-table aggregate over too few entities", async () => {
-      const { body } = await run("SELECT COUNT(*) AS n FROM api_usage WHERE customer_id IN (1, 2)", "pg-analyst");
+      const body = await ok("SELECT COUNT(*) AS n FROM api_usage WHERE customer_id IN (1, 2)", "pg-analyst");
       expect(body.rows).toEqual([]);
       expect(body.suppressedGroups).toBe(1);
     });
 
     it("refuses row-level output, and grouping by the entity itself yields nothing", async () => {
       expect((await run("SELECT endpoint, request_count FROM api_usage", "pg-analyst")).r.isError).toBe(true);
-      const { body } = await run(
+      const body = await ok(
         "SELECT customer_id, SUM(request_count) AS t FROM api_usage GROUP BY customer_id",
         "pg-analyst"
       );
@@ -164,7 +168,7 @@ describe("Live PostgreSQL masking and minimum group size", () => {
     });
 
     it("does not change results for roles without aggregate_only", async () => {
-      const { body } = await run("SELECT endpoint, request_count FROM api_usage ORDER BY id", "pg-admin");
+      const body = await ok("SELECT endpoint, request_count FROM api_usage ORDER BY id", "pg-admin");
       expect(body.rowCount).toBe(10);
       expect(body.suppressedGroups).toBeUndefined();
     });
