@@ -613,6 +613,21 @@ With OAuth on, the gateway can serve a page where approvers sign in at the ident
 - For `user_step_up` and `second_person` requests, `ApprovalRequired` includes `approval_url` (the page, focused on that request), and `MCP_SECURE_DB_ALERT_WEBHOOK_URL`, when set, also receives an `approval_requested` event with that link.
 - Deployments without OAuth keep the `approve_query` tool flow.
 
+#### Console activity view (`/approvals/activity`, also `/admin`)
+
+The same web console has a read-only **Activity** tab for people who audit the gateway. It uses the approval page's sign-in and session, so it needs no extra settings.
+
+- **Who can open it:** people whose role may read the audit log (`can_read_audit`, the same right as the `get_security_audit_log` tool). Agents and delegated tokens are refused. Others get `403`, and the tab is hidden for them. A viewer whose token carries a tenant sees only that tenant's events.
+- **What it shows:**
+  - counts of calls allowed, blocked and held for approval, and of people and agents;
+  - the top reasons calls were blocked, in plain language;
+  - calls per tenant;
+  - whether the hash-chained audit log verifies (cached for 30 seconds);
+  - the newest events (up to 200 shown), filterable by outcome, person, tenant and tool, each with who, which agent, the redacted request and the reason.
+- **Data source:** the newest 1,000 entries of the persistent audit log, or this process's in-memory buffer when persistence is off. It does not query the target database and changes nothing.
+- **Every view is audited** as tool `console:activity`; refusals are recorded as `BLOCKED_RBAC`. Pages follow the same rules as the approval page: no scripts, a strict CSP, `no-store` and escaped output.
+- **Multi-replica limit:** each replica reads its own audit file, so the view shows one replica's events. Ship audit logs to a central store (for example through the OpenTelemetry export) for a fleet-wide view.
+
 ### 8.7 Masking PII instead of blocking it
 
 A role or agent with `pii_mode: transform` gets the columns listed under `pii.transforms` masked instead of refused [E:CLAIM-090]:

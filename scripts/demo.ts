@@ -69,6 +69,7 @@ mcp-secure-db demo stack is ready.
 
   MCP endpoint     ${GATEWAY}/mcp        (OAuth bearer token required)
   Approval page    ${GATEWAY}/approvals
+  Admin console    ${GATEWAY}/admin        (sign in as admin)
   Health           ${GATEWAY}/readyz
   Metrics          ${GATEWAY}/metrics    (Authorization: Bearer demo-metrics-token)
   Keycloak         http://localhost:8080   (demo realm: "demo")

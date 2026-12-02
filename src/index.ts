@@ -18,6 +18,12 @@ import {
 import { ResolvedPolicy, assertGrantsRegistered } from "./policy/loader.js";
 import type { TemplatePolicy } from "./policy/schema.js";
 import {
+  ACTIVITY_PATH,
+  parseActivityFilters,
+  renderActivity,
+  type ActivityData,
+} from "./security/console-activity.js";
+import {
   bindTemplateParameters,
   buildDummyValidationSql,
   buildTemplateZodSchema,
@@ -745,6 +751,45 @@ export function createSecureMcpServer(
     return { role: secCtx.role, ...agentAuditFields(secCtx) };
   }
 
+  // Console activity view: newest audit entries (the hash-chained file when present,
+  // else this process's buffer), scoped to the viewer's tenant when they have one.
+  // Chain verification reads every retained segment, so its result is cached briefly.
+  const CONSOLE_ACTIVITY_ENTRIES = 1000;
+  let chainCache: { at: number; value: ActivityData["chain"] } | undefined;
+  function consoleActivityData(tenantScope?: string): ActivityData {
+    const fromFile = activeAudit.getPersistentEntries(CONSOLE_ACTIVITY_ENTRIES);
+    const source: ActivityData["source"] = fromFile.length > 0 ? "file" : "memory";
+    let entries = source === "file" ? fromFile : activeAudit.getEntries(CONSOLE_ACTIVITY_ENTRIES);
+    if (tenantScope) entries = entries.filter((e) => e.tenantId === tenantScope);
+    let chain: ActivityData["chain"] = null;
+    if (source === "file") {
+      if (!chainCache || clock() - chainCache.at > 30_000) {
+        try {
+          const r = activeAudit.verifyChain();
+          chainCache = {
+            at: clock(),
+            value: {
+              valid: r.valid,
+              entries: r.totalEntries,
+              algorithm: activeAudit.getChainState().algorithm,
+              ...(r.valid ? {} : { detail: String(r.error ?? r.failureFile ?? "see --verify-audit").slice(0, 200) }),
+            },
+          };
+        } catch (err: any) {
+          chainCache = { at: clock(), value: { valid: false, entries: 0, detail: String(err?.message ?? err).slice(0, 200) } };
+        }
+      }
+      chain = chainCache.value;
+    }
+    return {
+      entries,
+      source,
+      chain,
+      ...(tenantScope ? { tenantScope } : {}),
+      generatedAt: new Date(clock()).toISOString(),
+    };
+  }
+
   // ==========================================
   // APPROVALS AND BREAK-GLASS (Phase 2 M2)
   // ==========================================
@@ -1403,10 +1448,50 @@ export function createSecureMcpServer(
       },
       listPending: (ctx) => handleListPendingApprovals({ limit: 50 }, ctx),
       decide: (decision, args, ctx) => decide(decision, args, ctx),
+      canViewActivity: (ctx) => {
+        const secCtx = resolveAuthContext(undefined, ctx);
+        return !secCtx.identity?.agentId && rbac.canAccessTool(grantOf(secCtx), "get_security_audit_log");
+      },
+      activity: async (ctx, params) => {
+        const secCtx = resolveAuthContext(undefined, ctx);
+        const query = `VIEW ${ACTIVITY_PATH}${params.toString() ? `?${params.toString()}` : ""}`.slice(0, 500);
+        // Same right as the get_security_audit_log tool, and people only.
+        if (secCtx.identity?.agentId || !rbac.canAccessTool(grantOf(secCtx), "get_security_audit_log")) {
+          activeAudit.log({
+            principal: secCtx.principal,
+            ...auditIdentity(secCtx),
+            ...(secCtx.tenantId ? { tenantId: secCtx.tenantId } : {}),
+            tool: "console:activity",
+            query,
+            status: "BLOCKED_RBAC",
+            reason: "Console activity view needs a role with can_read_audit (people only).",
+          });
+          return {
+            ok: false,
+            message: "Your role cannot read the audit log. Ask an administrator for a role with can_read_audit.",
+          };
+        }
+        const data = consoleActivityData(secCtx.tenantId);
+        activeAudit.log({
+          principal: secCtx.principal,
+          ...auditIdentity(secCtx),
+          ...(secCtx.tenantId ? { tenantId: secCtx.tenantId } : {}),
+          tool: "console:activity",
+          query,
+          status: "SUCCESS",
+          rowCount: data.entries.length,
+        });
+        return { ok: true, body: renderActivity(data, parseActivityFilters(params)) };
+      },
       log: (event, detail) => activeLogger.info({ event, ...detail }),
       now: clock,
       ...(options.approvalPageFetch ? { fetchImpl: options.approvalPageFetch } : {}),
     });
+  }
+
+  if (approvalPage) {
+    // Short, memorable entry point for operators.
+    server.get("/admin", () => new Response(null, { status: 302, headers: { location: ACTIVITY_PATH } }));
   }
 
   // ==========================================
