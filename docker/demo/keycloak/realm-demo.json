@@ -1,0 +1,255 @@
+{
+  "realm": "demo",
+  "enabled": true,
+  "displayName": "mcp-secure-db demo",
+  "sslRequired": "none",
+  "accessTokenLifespan": 28800,
+  "ssoSessionIdleTimeout": 28800,
+  "ssoSessionMaxLifespan": 36000,
+  "roles": {
+    "realm": [
+      {
+        "name": "db-analysts"
+      },
+      {
+        "name": "db-approvers"
+      },
+      {
+        "name": "db-admins"
+      }
+    ]
+  },
+  "groups": [
+    {
+      "name": "tenant-acme",
+      "attributes": {
+        "tenant_id": [
+          "tenant_acme"
+        ]
+      }
+    },
+    {
+      "name": "tenant-globex",
+      "attributes": {
+        "tenant_id": [
+          "tenant_globex"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "mcp-approvals",
+      "name": "Approval page",
+      "secret": "demo-approvals-secret",
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:8000/approvals/callback"
+      ],
+      "webOrigins": [
+        "http://localhost:8000"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8000/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "mcp-secure-db-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "tenant",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "jsonType.label": "String",
+            "aggregate.attrs": "true",
+            "multivalued": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "name",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-full-name-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "mcp-demo-cli",
+      "name": "Demo token helper",
+      "secret": "demo-cli-secret",
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "mcp-secure-db-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "tenant",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "jsonType.label": "String",
+            "aggregate.attrs": "true",
+            "multivalued": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "name",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-full-name-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@demo.example.com",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Analyst",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "alice-demo-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "db-analysts"
+      ],
+      "groups": [
+        "/tenant-acme"
+      ]
+    },
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@demo.example.com",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Analyst",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "carol-demo-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "db-analysts"
+      ],
+      "groups": [
+        "/tenant-globex"
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@demo.example.com",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Approver",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob-demo-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "db-approvers"
+      ],
+      "groups": [
+        "/tenant-acme"
+      ]
+    },
+    {
+      "username": "admin",
+      "enabled": true,
+      "email": "admin@demo.example.com",
+      "emailVerified": true,
+      "firstName": "Platform",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin-demo-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "db-admins"
+      ]
+    }
+  ]
+}
