@@ -16,6 +16,7 @@ pnpm demo:down          # stops the stack and deletes its data
 |---|---|
 | MCP endpoint (OAuth bearer token) | `http://localhost:8000/mcp` |
 | Web approval page | `http://localhost:8000/approvals` |
+| Admin console: activity and audit chain (sign in as `admin`) | `http://localhost:8000/admin` |
 | Metrics (`Authorization: Bearer demo-metrics-token`) | `http://localhost:8000/metrics` |
 | Keycloak (realm `demo`) | `http://localhost:8080` |
 | PostgreSQL (database `mcp_demo`) | `localhost:55432` |
@@ -29,7 +30,7 @@ Passwords are `<user>-demo-password`. Roles and tenants come from the Keycloak t
 | alice | analyst | `tenant_acme` | Asks business questions about Acme Retail |
 | carol | analyst | `tenant_globex` | Asks business questions about Globex Supply |
 | bob | approver | `tenant_acme` | Approves Acme's sensitive queries on the approval page |
-| admin | admin | all tenants | Platform administrator: raw data and audit log |
+| admin | admin | all tenants | Platform administrator: raw data, audit log, and the console's Activity tab |
 
 ## The data
 
@@ -55,7 +56,7 @@ Database-side controls, independent of the gateway (`docker/demo/postgres/init/0
 
 ## What `pnpm demo:smoke` checks
 
-Unauthenticated calls refused; identity and tenant taken from the token; a certified template answers; the catalog explains business terms (policy definitions first, then the database's own comments); the role's certified example queries are served; Acme and Globex see different data and only their own; the admin sees all tenants; contact details masked; employee names refused; writes refused; individual pay refused; injected ticket text redacted; a pay query held for a second person; approval refused from a non-approver app; bob signs in through Keycloak's login form and approves on the web page; the approved query runs once and the approval cannot be reused; metrics need their token. CI runs the same checks on every pull request (`demo-smoke` job) and then verifies the audit hash chain.
+Unauthenticated calls refused; identity and tenant taken from the token; a certified template answers; the catalog explains business terms (policy definitions first, then the database's own comments); the role's certified example queries are served; Acme and Globex see different data and only their own; the admin sees all tenants; contact details masked; employee names refused; writes refused; individual pay refused; injected ticket text redacted; a pay query held for a second person; approval refused from a non-approver app; bob signs in through Keycloak's login form and approves on the web page; the admin console shows activity with an intact audit chain, and analysts are refused; the approved query runs once and the approval cannot be reused; metrics need their token. CI runs the same checks on every pull request (`demo-smoke` job) and then verifies the audit hash chain.
 
 ## Notes
 

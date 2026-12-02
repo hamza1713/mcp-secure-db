@@ -609,9 +609,24 @@ With OAuth on, the gateway can serve a page where approvers sign in at the ident
 - Startup is refused when the page is set but OAuth or approval rules are missing, when `approvals.approver_clients` is set and does not list the page's client, or when agents are configured and `agent_identity.direct_clients` does not list it (its sign-ins would otherwise be read as an agent).
 - Sign-in uses the authorization code flow with PKCE (S256) and asks for `max_age = max_auth_age_seconds`. The returned access token is verified like a token on `/mcp` (signature, issuer, audience, expiry) and must be issued to the page's client.
 - Every approve or deny goes through the same checks as `approve_query` and `deny_query` (approver client, recent `auth_time`, no agent or `act`, `can_approve`, tenant, no self-approval for `second_person`) and is audited the same way. The page only shows requests the person may see.
-- Sessions are stateless: the access token is kept in an AES-256-GCM encrypted, HttpOnly, `SameSite=Lax` cookie (Secure on https) that ends with the token. Forms carry a CSRF token bound to the session and must come from the page's own origin. Pages are sent with a strict Content-Security-Policy (no scripts), `no-store` and `no-referrer`.
+- Sessions are stateless: the access token is kept in an AES-256-GCM encrypted, HttpOnly, `SameSite=Lax` cookie (Secure on https) that ends with the token. Forms carry a CSRF token bound to the session and must come from the page's own origin. Pages are sent with a strict Content-Security-Policy (no scripts), `no-store` and `Referrer-Policy: same-origin` (nothing is sent to other sites; `no-referrer` would make browsers send `Origin: null` on the page's own forms, which the origin check refuses).
 - For `user_step_up` and `second_person` requests, `ApprovalRequired` includes `approval_url` (the page, focused on that request), and `MCP_SECURE_DB_ALERT_WEBHOOK_URL`, when set, also receives an `approval_requested` event with that link.
 - Deployments without OAuth keep the `approve_query` tool flow.
+
+#### Console activity view (`/approvals/activity`, also `/admin`)
+
+The same web console has a read-only **Activity** tab for people who audit the gateway. It uses the approval page's sign-in and session, so it needs no extra settings.
+
+- **Who can open it:** people whose role may read the audit log (`can_read_audit`, the same right as the `get_security_audit_log` tool). Agents and delegated tokens are refused. Others get `403`, and the tab is hidden for them. A viewer whose token carries a tenant sees only that tenant's events.
+- **What it shows:**
+  - counts of calls allowed, blocked and held for approval, and of people and agents;
+  - the top reasons calls were blocked, in plain language;
+  - calls per tenant;
+  - whether the hash-chained audit log verifies (cached for 30 seconds);
+  - the newest events (up to 200 shown), filterable by outcome, person, tenant and tool, each with who, which agent, the redacted request and the reason.
+- **Data source:** the newest 1,000 entries of the persistent audit log, or this process's in-memory buffer when persistence is off. It does not query the target database and changes nothing.
+- **Every view is audited** as tool `console:activity`; refusals are recorded as `BLOCKED_RBAC`. Pages follow the same rules as the approval page: no scripts, a strict CSP, `no-store` and escaped output.
+- **Multi-replica limit:** each replica reads its own audit file, so the view shows one replica's events. Ship audit logs to a central store (for example through the OpenTelemetry export) for a fleet-wide view.
 
 ### 8.7 Masking PII instead of blocking it
 

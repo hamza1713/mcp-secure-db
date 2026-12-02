@@ -18,6 +18,8 @@
 import crypto from "node:crypto";
 
 export const APPROVAL_PAGE_PATH = "/approvals";
+/** Read-only activity view of the same console (same sign-in and session cookie path). */
+export const ACTIVITY_PATH = `${APPROVAL_PAGE_PATH}/activity`;
 const MIN_SESSION_KEY_BYTES = 32;
 /** How long a sign-in attempt (state, PKCE verifier) stays valid. */
 const LOGIN_TTL_SECONDS = 600;
@@ -190,8 +192,8 @@ export function escapeHtml(value: unknown): string {
 }
 
 const PAGE_CSS = `
-:root{color-scheme:light dark;--fg:#1d1d1f;--muted:#5f6368;--bg:#fafafa;--card:#fff;--line:#dadce0;--accent:#1a5fb4;--ok:#1e7d32;--on-ok:#fff;--bad:#b3261e}
-@media (prefers-color-scheme:dark){:root{--fg:#e8eaed;--muted:#a8adb4;--bg:#16181b;--card:#1f2226;--line:#3c4043;--accent:#8ab4f8;--ok:#81c995;--on-ok:#0d2615;--bad:#f28b82}}
+:root{color-scheme:light dark;--fg:#1d1d1f;--muted:#5f6368;--bg:#fafafa;--card:#fff;--line:#dadce0;--accent:#1a5fb4;--ok:#1e7d32;--on-ok:#fff;--bad:#b3261e;--warn:#9a5b00}
+@media (prefers-color-scheme:dark){:root{--fg:#e8eaed;--muted:#a8adb4;--bg:#16181b;--card:#1f2226;--line:#3c4043;--accent:#8ab4f8;--ok:#81c995;--on-ok:#0d2615;--bad:#f28b82;--warn:#fdd663}}
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--fg);background:var(--bg)}
 header{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.9rem 1.5rem;border-bottom:1px solid var(--line);background:var(--card)}
 header h1{font-size:1.05rem;margin:0}main{max-width:62rem;margin:0 auto;padding:1.5rem}
@@ -205,6 +207,17 @@ button,.button{font:inherit;padding:.45rem 1rem;border-radius:6px;border:1px sol
 button.approve{background:var(--ok);border-color:var(--ok);color:var(--on-ok)}button.deny{color:var(--bad);border-color:var(--bad)}
 .notice{padding:.75rem 1rem;border-radius:6px;border:1px solid var(--line);margin:0 0 1rem}.notice.err{border-color:var(--bad)}.notice.ok{border-color:var(--ok)}
 .muted{color:var(--muted)}
+nav.console{display:flex;gap:1rem;align-items:center}nav.console a{color:var(--fg);text-decoration:none;padding:.2rem 0;border-bottom:2px solid transparent}nav.console a.current{border-bottom-color:var(--accent);font-weight:600}
+main.wide{max-width:84rem}h2{font-size:1rem;margin:0 0 .5rem}
+.stats{display:flex;flex-wrap:wrap;gap:.75rem;margin:0 0 .5rem}.stat{flex:1 1 8rem;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}.stat .n{font-size:1.6rem;font-weight:600}
+.stat.ok .n{color:var(--ok)}.stat.bad .n{color:var(--bad)}.stat.warn .n{color:var(--warn)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:1rem;margin:0 0 1rem}.cols .card{margin:0}
+ul.plain{list-style:none;margin:0;padding:0}ul.plain li{padding:.15rem 0}
+.pill{display:inline-block;padding:.05rem .55rem;border-radius:99px;border:1px solid var(--line);font-size:.8rem;white-space:nowrap}.pill.ok{border-color:var(--ok);color:var(--ok)}.pill.bad{border-color:var(--bad);color:var(--bad)}.pill.warn{border-color:var(--warn);color:var(--warn)}
+nav.tabs{display:flex;gap:.25rem;margin:.25rem 0 .75rem}a.tab{padding:.3rem .8rem;border:1px solid var(--line);border-radius:99px;color:var(--fg);text-decoration:none;font-size:.9rem}a.tab.current{border-color:var(--accent);color:var(--accent);font-weight:600}
+form.filters{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 .75rem}form.filters input[type=text]{flex:1 1 10rem;padding:.4rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+table{width:100%;border-collapse:collapse;font-size:.88rem}th,td{text-align:left;vertical-align:top;padding:.45rem .5rem;border-top:1px solid var(--line)}th{color:var(--muted);font-weight:500}
+.scroll{overflow-x:auto}td code{font:12px/1.4 ui-monospace,Consolas,monospace;overflow-wrap:anywhere;word-break:break-word}td:nth-child(6){min-width:16rem}.why{font-size:.8rem;margin-top:.2rem}.nowrap{white-space:nowrap}
 `;
 
 export const PAGE_CSS_HASH = `sha256-${crypto.createHash("sha256").update(PAGE_CSS, "utf8").digest("base64")}`;
@@ -214,25 +227,43 @@ export function securityHeaders(): Record<string, string> {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy": `default-src 'none'; style-src '${PAGE_CSS_HASH}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
-    "referrer-policy": "no-referrer",
+    // Not "no-referrer": with it, browsers send `Origin: null` on the page's own form
+    // posts, and the same-origin check below refuses every Approve/Deny click.
+    // "same-origin" still sends nothing to other sites.
+    "referrer-policy": "same-origin",
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "cross-origin-opener-policy": "same-origin",
   };
 }
 
+export interface ConsoleNav {
+  current: "approvals" | "activity";
+  showActivity: boolean;
+}
+
 export function renderShell(
   title: string,
   body: string,
-  who?: { principal: string; role: string; csrf: string }
+  who?: { principal: string; role: string; csrf: string },
+  nav?: ConsoleNav
 ): string {
+  const links = nav
+    ? `<nav class="console"><a href="${APPROVAL_PAGE_PATH}"${nav.current === "approvals" ? ' class="current"' : ""}>Approvals</a>${
+        nav.showActivity
+          ? `<a href="${ACTIVITY_PATH}"${nav.current === "activity" ? ' class="current"' : ""}>Activity</a>`
+          : ""
+      }</nav>`
+    : "";
   const right = who
     ? `<span class="who">${escapeHtml(who.principal)} · ${escapeHtml(who.role)}</span>
        <form method="post" action="${APPROVAL_PAGE_PATH}/logout"><input type="hidden" name="csrf" value="${escapeHtml(who.csrf)}"><button type="submit">Sign out</button></form>`
     : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)} · mcp-secure-db</title><style>${PAGE_CSS}</style></head>
-<body><header><h1>mcp-secure-db approvals</h1><div class="account">${right}</div></header><main>${body}</main></body></html>`;
+<body><header><h1>mcp-secure-db console</h1>${links}<div class="account">${right}</div></header><main${
+    nav?.current === "activity" ? ' class="wide"' : ""
+  }>${body}</main></body></html>`;
 }
 
 export interface PendingView {
@@ -309,10 +340,16 @@ ${selfBlocked ? `<span class="muted">A second person must approve your own reque
   return parts.join("\n");
 }
 
-export function renderSignIn(message?: string, focusId?: string): string {
-  const href = `${APPROVAL_PAGE_PATH}/login${focusId ? `?id=${encodeURIComponent(focusId)}` : ""}`;
+export function renderSignIn(message?: string, focusId?: string, next?: "activity"): string {
+  const href = `${APPROVAL_PAGE_PATH}/login${
+    focusId ? `?id=${encodeURIComponent(focusId)}` : next ? `?next=${next}` : ""
+  }`;
+  const purpose =
+    next === "activity"
+      ? "see what agents and people asked, and what the gateway allowed, held or blocked"
+      : "review queries waiting for approval";
   return `${message ? `<p class="notice err" role="alert">${escapeHtml(message)}</p>` : ""}
-<div class="card"><p>Sign in with your organisation account to review queries waiting for approval.</p>
+<div class="card"><p>Sign in with your organisation account to ${purpose}.</p>
 <p><a class="button" href="${escapeHtml(href)}">Sign in</a></p>
 <p class="muted">Approvals need a recent sign-in from this page's approver app; agents and delegated tokens cannot approve.</p></div>`;
 }
@@ -360,12 +397,24 @@ export interface ApprovalPageDeps {
   log: (event: string, detail: Record<string, unknown>) => void;
   now: () => number;
   fetchImpl?: typeof fetch;
+  /**
+   * Read-only activity view. Returns the page body, or a refusal for callers who may not
+   * read the audit log. When absent, the console has no Activity tab.
+   */
+  activity?: (
+    ctx: { auth: PageAuth },
+    params: URLSearchParams
+  ) => Promise<{ ok: true; body: string } | { ok: false; message: string }>;
+  /** Whether to show the Activity tab to this caller. */
+  canViewActivity?: (ctx: { auth: PageAuth }) => boolean;
 }
 
 interface LoginState {
   state: string;
   verifier: string;
   focusId?: string;
+  /** Page to return to after sign-in. */
+  next?: "activity";
   exp: number;
 }
 
@@ -445,8 +494,17 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
     for (const sc of setCookies) headers.append("set-cookie", sc);
     return new Response(null, { status, headers });
   };
-  const signInPage = (status: number, message?: string, focusId?: string, setCookies: string[] = []) =>
-    html(status, renderShell("Sign in", renderSignIn(message, focusId)), setCookies);
+  const signInPage = (
+    status: number,
+    message?: string,
+    focusId?: string,
+    setCookies: string[] = [],
+    next?: "activity"
+  ) => html(status, renderShell("Sign in", renderSignIn(message, focusId, next)), setCookies);
+  const navFor = (auth: PageAuth, current: ConsoleNav["current"]): ConsoleNav => ({
+    current,
+    showActivity: Boolean(deps.activity && deps.canViewActivity?.({ auth })),
+  });
   const refused = (text: string) => html(403, renderShell("Refused", `<p class="notice err">${escapeHtml(text)}</p>`));
 
   const rawRequest = (c: any): Request => c.req.raw as Request;
@@ -496,6 +554,7 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
     const who = deps.whoami(ctx);
     const csrf = keys.csrfFor(sess.token);
     const header = { principal: who.principal, role: who.role, csrf };
+    const nav = navFor(sess.auth, "approvals");
     if (!who.authenticated) {
       return html(
         403,
@@ -506,7 +565,7 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
     if (res.isError) {
       return html(
         403,
-        renderShell("Not allowed", `<p class="notice err">${escapeHtml(res.content[0]?.text ?? "Not allowed.")}</p>`, header)
+        renderShell("Not allowed", `<p class="notice err">${escapeHtml(res.content[0]?.text ?? "Not allowed.")}</p>`, header, nav)
       );
     }
     const body = JSON.parse(res.content[0].text) as { pending: PendingView[]; can_approve_others: boolean };
@@ -522,7 +581,8 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
           ...(focusId ? { focusId } : {}),
           ...(notice ? { notice } : {}),
         }),
-        header
+        header,
+        nav
       )
     );
   }
@@ -544,9 +604,15 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
 
   app.get(`${APPROVAL_PAGE_PATH}/login`, (c) => {
     const focusId = focusParam(c);
+    const next = new URL(rawRequest(c).url).searchParams.get("next") === "activity" ? "activity" : undefined;
     const state = crypto.randomBytes(32).toString("base64url");
     const { verifier, challenge } = pkcePair();
-    const login: LoginState = { state, verifier, exp: nowSec() + LOGIN_TTL_SECONDS, ...(focusId ? { focusId } : {}) };
+    const login: LoginState = {
+      state,
+      verifier,
+      exp: nowSec() + LOGIN_TTL_SECONDS,
+      ...(focusId ? { focusId } : next ? { next } : {}),
+    };
     const url = new URL(deps.authorizationEndpoint);
     for (const [k, v] of Object.entries(deps.extraAuthParams ?? {})) url.searchParams.set(k, v);
     url.searchParams.set("response_type", "code");
@@ -651,11 +717,47 @@ export function registerApprovalPage(app: RouteHost, deps: ApprovalPageDeps): vo
       );
     }
     deps.log("approval_page_signin", { principal: deps.whoami({ auth }).principal });
-    return redirect(`${APPROVAL_PAGE_PATH}${login.focusId ? `?id=${login.focusId}#${login.focusId}` : ""}`, [
+    const landing =
+      login.next === "activity"
+        ? ACTIVITY_PATH
+        : `${APPROVAL_PAGE_PATH}${login.focusId ? `?id=${login.focusId}#${login.focusId}` : ""}`;
+    return redirect(landing, [
       clearLogin,
       cookie(SESSION_COOKIE, sealed, exp - nowSec()),
     ]);
   });
+
+  if (deps.activity) {
+    const activity = deps.activity;
+    app.get(ACTIVITY_PATH, async (c) => {
+      const sess = await session(c);
+      if (!sess) {
+        const hadCookie = Boolean(cookiesOf(c)[SESSION_COOKIE]);
+        return signInPage(
+          200,
+          hadCookie ? "Your session has ended. Sign in again." : undefined,
+          undefined,
+          hadCookie ? [clearCookie(SESSION_COOKIE)] : [],
+          "activity"
+        );
+      }
+      const ctx = { auth: sess.auth };
+      const who = deps.whoami(ctx);
+      const header = { principal: who.principal, role: who.role, csrf: keys.csrfFor(sess.token) };
+      const nav = navFor(sess.auth, "activity");
+      const result = await activity(ctx, new URL(rawRequest(c).url).searchParams);
+      if (!result.ok) {
+        return html(
+          403,
+          renderShell("Not allowed", `<p class="notice err">${escapeHtml(result.message)}</p>`, header, {
+            ...nav,
+            showActivity: false,
+          })
+        );
+      }
+      return html(200, renderShell("Activity", result.body, header, nav));
+    });
+  }
 
   app.post(`${APPROVAL_PAGE_PATH}/decide`, async (c) => {
     if (!sameOrigin(c)) return refused("Request refused: it did not come from this page.");

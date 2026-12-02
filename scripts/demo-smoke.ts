@@ -261,6 +261,19 @@ async function main(): Promise<number> {
     return `${rows.length} departments; second use refused`;
   });
 
+  await check("Admin console shows activity and an intact audit chain; analysts are refused", async () => {
+    const admin = await signInToApprovalPage("admin");
+    const res = await fetch(`${GATEWAY}/approvals/activity?view=blocked`, { headers: { cookie: admin.header() } });
+    const html = await res.text();
+    expect(res.status === 200, `admin got ${res.status}`);
+    expect(html.includes(">Intact<"), "audit chain not shown as intact");
+    expect(html.includes("Blocked: query check"), "blocked events missing");
+    const aliceJar = await signInToApprovalPage("alice");
+    const refused = await fetch(`${GATEWAY}/approvals/activity`, { headers: { cookie: aliceJar.header() } });
+    expect(refused.status === 403, `analyst got ${refused.status}`);
+    return "admin 200 with chain intact; analyst 403";
+  });
+
   await check("Metrics need the token", async () => {
     const no = await fetch(`${GATEWAY}/metrics`);
     const yes = await fetch(`${GATEWAY}/metrics`, { headers: { authorization: "Bearer demo-metrics-token" } });
