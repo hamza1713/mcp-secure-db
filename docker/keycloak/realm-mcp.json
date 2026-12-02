@@ -341,6 +341,46 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "mcp-approvals",
+      "secret": "test-approvals-secret",
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "serviceAccountsEnabled": false,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost/approvals/callback"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "mcp-secure-db-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "user realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
     }
   ],
   "roles": {
@@ -373,6 +413,24 @@
       ],
       "realmRoles": [
         "db-analysts"
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@demo.internal",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Approver",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob-test-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "db-admins"
       ]
     }
   ]

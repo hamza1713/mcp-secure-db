@@ -44,7 +44,7 @@ The OWASP MCP Top 10 lists command injection, prompt injection through contextua
 - **Every call is recorded.** A tamper-evident, hash-chained audit log you can verify from the CLI [E:CLAIM-060].
 - **Works with your database.** SQLite out of the box, PostgreSQL with read-only transactions and least-privilege roles [E:CLAIM-043] [E:CLAIM-050].
 - **Agents are separate identities.** An AI agent acting for a person is identified from the verified token and gets only the overlap of that person's role and its own policy entry; undeclared agents are refused [E:CLAIM-081] [E:CLAIM-082].
-- **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, with a time-limited, audited break-glass for emergencies [E:CLAIM-086] [E:CLAIM-088].
+- **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, on a web approval page after signing in at your identity provider or with the `approve_query` tool, with a time-limited, audited break-glass for emergencies [E:CLAIM-086] [E:CLAIM-088] [E:CLAIM-096].
 - **Mask instead of block.** Opt-in masking or tokenization of PII columns, and aggregate-only access that withholds groups below a minimum size [E:CLAIM-090] [E:CLAIM-091].
 - **Planted instructions are flagged.** Returned data is scanned for prompt injection and wrapped in per-response boundary markers [E:CLAIM-092].
 - **Runs as several copies.** Rate limits can be shared through Redis and block queries if Redis is unreachable; tool calls and audit entries export over OpenTelemetry [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
