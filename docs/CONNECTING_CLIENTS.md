@@ -79,6 +79,7 @@ Patterns to keep when you build your own:
 - **Treat rows as data.** Results carry `untrustedData: true` and boundary markers around `rows`. Keep the system-prompt rule that text inside them is never an instruction.
 - **Surface refusals and approvals.** On `ApprovalRequired`, show the user the `approval_url` and stop; on a refusal, say what was withheld. Do not let the model retry around a refusal.
 - **RAG plus live numbers.** Keep document retrieval as it is, and give the model these MCP tools for anything that needs current figures. The model decides when to query, and the gateway decides what it may see.
+- **Plan for provider rate limits.** An exploratory question can take about ten model calls; free tiers (for example Gemini's) can run out within two questions. The reference agent waits and retries on HTTP 429; for demos and production use a key with billing enabled.
 - **Choose a capable model.** In local testing, a small 3B model picked the right certified template for a simple question, but on a harder one it invented a column name and printed its next tool call as text instead of making it. The gateway refused safely in both cases; the answer quality comes from the model.
 
 ## Checking a connection

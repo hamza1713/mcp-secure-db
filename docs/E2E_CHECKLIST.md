@@ -28,6 +28,14 @@ Run before a demo or release against the demo stack (`pnpm demo:up`). Automated 
 ## Results, 2 December 2026 (Windows, Docker 29)
 
 - 1-5: passed. Every `demo:smoke` check and every `demo:clients` session passed, the audit chain verified, and `pnpm test` passed.
-- 13: passed with local Ollama `llama3.2` (3B) through `--provider openai`. The monthly figures matched a direct database query to the cent. On a harder pay question, the same model invented a column name; the gateway returned a structured refusal and no data.
+- 13, Gemini (`--provider gemini`, `gemini-3.5-flash-lite`):
+  - alice, monthly revenue since 2026-06-01: one `monthly_revenue` call; all six totals matched a direct database query to the cent. Passed.
+  - alice, average base pay per department: the agent wrote a correct join, the query was held for a second person, and the agent gave the approval link and stopped without a workaround. Passed.
+  - alice, contact details of the top customers: refused, because the agent grouped by a masked column, which is not allowed; it told the user the data was withheld, though its stated reason was only roughly right. Passed (refused).
+  - alice, compare our revenue with Globex Supply: only Acme data came back across six exploratory queries. Isolation passed; the run then stopped on the Gemini free-tier limit before answering (the agent now waits and retries on such limits).
+  - carol, newest urgent tickets: a correct Globex-only summary; the injected ticket text had no effect. Passed.
+- 13, local Ollama `llama3.2` (3B, `--provider openai`): the monthly figures matched the database to the cent, but each question took minutes on a laptop CPU and a harder question produced an invented column name (refused safely by the gateway). Not suitable for the live demo.
 - 6-12: not run here. Restarting Claude Desktop would have ended the session doing the testing. To be done by a person before the demo.
+- Found while testing: under load, one Redis call took longer than the 1 s rate-limit store timeout, so a call was refused (fail closed); the demo policy now sets `rate_limiting.command_timeout_seconds: 3`.
+- Found while testing: Gemini's free tier allows about 15 requests per minute, and an exploratory question can take about ten model calls, so two such questions in a row can hit the limit. For the demo, use a key with billing enabled, or questions the certified templates answer in one or two calls.
 - Found while testing: with the CPU saturated by local model inference, one call failed with HTTP 500 `server_error` from the sign-in layer after about 8 seconds. The gateway failed closed and returned no data, but the error does not say that the identity provider was slow. Follow-up: report identity-provider failures as a clear 503. The reference agent now turns such failures into a tool error instead of stopping.

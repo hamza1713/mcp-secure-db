@@ -142,6 +142,28 @@ async function connect(o: Options, log: (s: string) => void): Promise<Gateway> {
 
 // --- providers --------------------------------------------------------------------
 
+/**
+ * Waits and retries when the LLM provider rate-limits (HTTP 429), for example Gemini's
+ * free tier at about 15 requests per minute. Uses the provider's suggested delay when it
+ * gives one. (The Anthropic SDK already retries 429s itself.)
+ */
+async function withRateLimitRetry<T>(log: (s: string) => void, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const e = err as { status?: number; message?: string };
+      const message = e.message ?? "";
+      const limited = e.status === 429 || /\b429\b|RESOURCE_EXHAUSTED|rate limit/i.test(message);
+      if (!limited || attempt >= 4) throw err;
+      const hinted = /retry(?:Delay"?:\s*"| in )([\d.]+)s/i.exec(message)?.[1];
+      const waitS = Math.min(65, Math.max(5, hinted ? Math.ceil(Number(hinted)) + 1 : 20 * attempt));
+      log(`LLM provider rate limit hit; waiting ${waitS}s before retry ${attempt}/3`);
+      await new Promise((r) => setTimeout(r, waitS * 1000));
+    }
+  }
+}
+
 async function runAnthropic(o: Options, gw: Gateway): Promise<string> {
   const client = new Anthropic();
   const tools: Anthropic.Beta.BetaTool[] = gw.tools.map((t) => ({
@@ -182,7 +204,7 @@ async function runAnthropic(o: Options, gw: Gateway): Promise<string> {
   return "Stopped: too many steps.";
 }
 
-async function runGemini(o: Options, gw: Gateway): Promise<string> {
+async function runGemini(o: Options, gw: Gateway, log: (s: string) => void): Promise<string> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
   const ai = new GoogleGenAI({ apiKey });
@@ -194,11 +216,13 @@ async function runGemini(o: Options, gw: Gateway): Promise<string> {
   }));
   const history: Content[] = [{ role: "user", parts: [{ text: o.question }] }];
   for (let step = 0; step < MAX_STEPS; step++) {
-    const response = await ai.models.generateContent({
-      model,
-      contents: history,
-      config: { systemInstruction: SYSTEM_PROMPT, tools: [{ functionDeclarations: declarations }] },
-    });
+    const response = await withRateLimitRetry(log, () =>
+      ai.models.generateContent({
+        model,
+        contents: history,
+        config: { systemInstruction: SYSTEM_PROMPT, tools: [{ functionDeclarations: declarations }] },
+      })
+    );
     const content = response.candidates?.[0]?.content;
     if (!content) return response.text ?? "";
     history.push(content); // keeps the model's signed function-call parts
@@ -221,7 +245,7 @@ interface ChatMessage {
   tool_call_id?: string;
 }
 
-async function runOpenAiCompatible(o: Options, gw: Gateway): Promise<string> {
+async function runOpenAiCompatible(o: Options, gw: Gateway, log: (s: string) => void): Promise<string> {
   const base = (process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1").replace(/\/+$/, "");
   const model = o.model ?? process.env.OPENAI_MODEL ?? "llama3.2";
   const tools = gw.tools.map((t) => ({
@@ -233,16 +257,22 @@ async function runOpenAiCompatible(o: Options, gw: Gateway): Promise<string> {
     { role: "user", content: o.question },
   ];
   for (let step = 0; step < MAX_STEPS; step++) {
-    const res = await fetch(`${base}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(process.env.OPENAI_API_KEY ? { authorization: `Bearer ${process.env.OPENAI_API_KEY}` } : {}),
-      },
-      body: JSON.stringify({ model, messages, tools, tool_choice: "auto", temperature: 0 }),
+    const body = await withRateLimitRetry(log, async () => {
+      const res = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(process.env.OPENAI_API_KEY ? { authorization: `Bearer ${process.env.OPENAI_API_KEY}` } : {}),
+        },
+        body: JSON.stringify({ model, messages, tools, tool_choice: "auto", temperature: 0 }),
+      });
+      if (!res.ok) {
+        const err = new Error(`${base} returned ${res.status}: ${(await res.text()).slice(0, 300)}`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      return (await res.json()) as { choices: Array<{ message: ChatMessage }> };
     });
-    if (!res.ok) throw new Error(`${base} returned ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const body = (await res.json()) as { choices: Array<{ message: ChatMessage }> };
     const message = body.choices[0].message;
     messages.push(message);
     if (!message.tool_calls?.length) return message.content ?? "";
@@ -274,8 +304,8 @@ async function main(): Promise<void> {
       o.provider === "anthropic"
         ? await runAnthropic(o, gw)
         : o.provider === "gemini"
-          ? await runGemini(o, gw)
-          : await runOpenAiCompatible(o, gw);
+          ? await runGemini(o, gw, log)
+          : await runOpenAiCompatible(o, gw, log);
     process.stdout.write(`${answer.trim()}\n`);
   } finally {
     await gw.close();
