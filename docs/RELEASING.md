@@ -34,9 +34,9 @@ Do a dry run on a fork, or on `main` before merging the first release PR.
 3. **CI on release PRs (optional):** PRs opened with the default `GITHUB_TOKEN` do not trigger other workflows. To run CI on release PRs, add a fine-grained token or GitHub App token as `RELEASE_PLEASE_TOKEN` (contents and pull requests: read/write).
 4. **GHCR visibility:** after the first release, set the `mcp-secure-db` container and `charts/mcp-secure-db` packages to public in the package settings if they should be pullable without credentials.
 
-## First release
+## Release history and forcing a version
 
-`.release-please-manifest.json` starts at `0.0.0` and no release has been tagged yet. The history contains breaking-change commits (`!`), so the first release PR proposes **1.0.0**, which matches the version already in `package.json` and `Chart.yaml`. If a different first version is wanted, add `"release-as": "X.Y.Z"` to the package in `release-please-config.json`, and remove it after that release.
+The first release, `v1.0.0`, has been tagged, and `.release-please-manifest.json` records the last released version. release-please derives each next version from the conventional commits merged since then. To force a specific version, add `"release-as": "X.Y.Z"` to the package in `release-please-config.json`, and remove it after that release.
 
 ## Chart testing in CI
 
