@@ -112,6 +112,8 @@ export interface PostgresAstValidatorOptions {
   maxOffset?: number;
   allowedSchemas?: string[];
   extraAllowedViews?: string[];
+  /** Operators from the default deny list that this deployment allows (only @>, <@, @@). */
+  allowedOperators?: string[];
   roleAllowedTables?: Record<UserRole, readonly string[]>;
   tableMetadata?: Record<string, TableMetadata>;
   piiColumns?: Set<string>;
@@ -167,6 +169,7 @@ export class PostgresAstValidator {
   private readonly maxOffset: number;
   private readonly allowedSchemas: Set<string>;
   private readonly extraAllowedViews: Set<string>;
+  private readonly allowedOperators: ReadonlySet<string>;
   private readonly roleAllowedTables: Record<UserRole, readonly string[]>;
   private readonly tableMetadata: Record<string, TableMetadata>;
   private readonly piiColumns: Set<string>;
@@ -189,6 +192,11 @@ export class PostgresAstValidator {
     this.maxOffset = options.maxOffset ?? SQL_LIMITS.maxOffset;
     this.allowedSchemas = new Set(
       (options.allowedSchemas ?? ["public"]).map((s) => s.toLowerCase())
+    );
+    // Only the containment and full-text operators can be opted in; JSON arrows and regex
+    // operators stay denied whatever the options say.
+    this.allowedOperators = new Set(
+      (options.allowedOperators ?? []).filter((op) => op === "@>" || op === "<@" || op === "@@")
     );
     this.extraAllowedViews = new Set(
       (options.extraAllowedViews ?? []).map((v) => v.toLowerCase())
@@ -1548,8 +1556,12 @@ export class PostgresAstValidator {
         throw new Error("Operator 'SIMILAR TO' is not permitted.");
       }
 
-      if (DISALLOWED_PG_OPERATORS.has(opName)) {
-        throw new Error(`Operator '${opName}' is not permitted.`);
+      if (DISALLOWED_PG_OPERATORS.has(opName) && !this.allowedOperators.has(opName)) {
+        throw new Error(
+          opName === "@>" || opName === "<@" || opName === "@@"
+            ? `Operator '${opName}' is not permitted (a deployment can allow it with adhoc_sql.allow_operators).`
+            : `Operator '${opName}' is not permitted.`
+        );
       }
 
       if (

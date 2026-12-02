@@ -330,6 +330,8 @@ export interface ResolvedPolicy {
     defaultLimit: number;
     maxRows: number;
     maxOffset: number;
+    /** Denied-by-default PostgreSQL operators this deployment allows (adhoc_sql.allow_operators). */
+    allowOperators: string[];
   };
   /** Every authenticated role: the built-ins plus custom roles from the policy. */
   roles: Record<string, ResolvedRolePolicy>;
@@ -630,6 +632,7 @@ export function resolvePolicyObject(
       defaultLimit: doc.adhoc_sql.default_limit,
       maxRows: doc.adhoc_sql.max_rows,
       maxOffset: doc.adhoc_sql.max_offset,
+      allowOperators: [...doc.adhoc_sql.allow_operators],
     },
     roles,
     grants,
@@ -761,6 +764,7 @@ export function buildDefaultDemoPolicy(
       defaultLimit: SQL_LIMITS.defaultLimit,
       maxRows: SQL_LIMITS.maxRows,
       maxOffset: SQL_LIMITS.maxOffset,
+      allowOperators: [],
     },
     roles: demoRoles,
     grants: deriveGrants(demoRoles),

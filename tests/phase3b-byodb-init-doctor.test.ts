@@ -144,7 +144,7 @@ describe("B1 init", () => {
     column_comment,
   }));
 
-  function fakeInitDb(samples: Record<string, string[]> = {}) {
+  function fakeInitDb(samples: Record<string, string[]> = {}, publicCreate: string[] = []) {
     const queries: string[] = [];
     return {
       queries,
@@ -152,6 +152,7 @@ describe("B1 init", () => {
         queries.push(sql);
         if (sql.includes("current_user AS user, current_database()")) return { rows: [{ user: "owner", database: "shop" }] };
         if (sql.includes("pg_catalog.format_type")) return { rows: catalogRows };
+        if (sql.includes("has_schema_privilege('public'")) return { rows: publicCreate.map((name) => ({ name })) };
         const col = /SELECT "([^"]+)"::text/.exec(sql)?.[1];
         if (col) return { rows: (samples[col] ?? []).map((v) => ({ v })) };
         throw new Error(`unexpected query: ${sql.slice(0, 60)}`);
@@ -169,13 +170,46 @@ describe("B1 init", () => {
     const doc = parse(r.policyYaml);
     expect(PolicyFileSchema.safeParse(doc).success).toBe(true);
     expect(doc.pii.columns).toEqual({ customers: ["contact_email", "Phone"] });
-    expect(doc.roles.analyst).toMatchObject({ pg_role: "mcp_analyst", tables: ["customers", "monthly_sales", "orders"] });
+    expect(doc.roles.analyst).toMatchObject({ pg_role: "mcp_analyst", tables: ["customers", "orders"] });
+    expect(doc.roles.analyst.views).toBeUndefined();
+    expect(doc.roles.admin.views).toEqual(["monthly_sales"]);
+    expect(r.policyYaml).toContain("Views (monthly_sales) are admin-only");
     expect(doc.roles.admin.allow_pii).toBe(true);
     expect(doc.engine.role_switching).toBe(true);
     expect(r.policyYaml).not.toMatch(/&a\d|\*a\d/); // no YAML anchors for reviewers to puzzle over
     expect(r.tenantColumnHint).toBe("tenant_id");
     expect(r.policyYaml).toContain("REVIEW BEFORE USE");
     expect(db.queries.some((q) => /::text AS v/.test(q))).toBe(false); // no data read without --sample-pii
+  });
+
+  it("never flags key columns, but does flag identity numbers and photos", async () => {
+    const extra = [
+      ["public", "staff", "r", "2", null, "address_id", "integer", null],
+      ["public", "staff", "r", "2", null, "national_id", "text", null],
+      ["public", "staff", "r", "2", null, "picture", "bytea", null],
+      ["public", "staff", "r", "2", null, "store_id", "integer", null],
+      ["public", "staff", "r", "2", null, "password", "text", null],
+    ].map(([schema, table_name, relkind, row_estimate, table_comment, column_name, data_type, column_comment]) => ({
+      schema, table_name, relkind, row_estimate, table_comment, column_name, data_type, column_comment,
+    }));
+    catalogRows.push(...extra);
+    try {
+      const r = await runInit(fakeInitDb() as any, opts);
+      const staff = r.tables.find((t) => t.name === "staff")!;
+      expect(staff.columns.filter((c) => c.pii).map((c) => c.name)).toEqual(["national_id", "picture", "password"]);
+      expect(staff.columns.filter((c) => c.secret).map((c) => c.name)).toEqual(["password"]);
+      // Admins get every column except the credential.
+      expect(r.setupSql).toContain('GRANT SELECT ("address_id", "national_id", "picture", "store_id") ON "public"."staff" TO mcp_admin;');
+      expect(r.policyYaml).toContain("Credentials (staff.password) are granted to no database role");
+    } finally {
+      catalogRows.splice(catalogRows.length - extra.length, extra.length);
+    }
+  });
+
+  it("warns in the setup script when every login may create objects in a schema", async () => {
+    const r = await runInit(fakeInitDb({}, ["public"]) as any, opts);
+    expect(r.publicCreateSchemas).toEqual(["public"]);
+    expect(r.setupSql).toContain('-- REVOKE CREATE ON SCHEMA "public" FROM PUBLIC;');
   });
 
   it("writes a setup script that grants analysts only non-personal columns and never writes", async () => {

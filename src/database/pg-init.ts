@@ -26,7 +26,12 @@ export interface InitColumn {
   type: string;
   comment?: string;
   pii?: { reason: string };
+  /** Credentials (password hashes, tokens, keys): granted to no role, admins included. */
+  secret?: boolean;
 }
+
+/** Column names that hold credentials rather than personal data. */
+const SECRET_NAME = /(?:^|_)(?:password|passwd|pwd|secret|token|api_?key|private_?key|client_secret|salt|hash)(?:$|_)/i;
 
 export interface InitTable {
   schema: string;
@@ -40,6 +45,8 @@ export interface InitTable {
 export interface InitResult {
   database: string;
   user: string;
+  /** Schemas where PUBLIC (every login) may create objects. */
+  publicCreateSchemas: string[];
   tables: InitTable[];
   skipped: Array<{ name: string; reason: string }>;
   tenantColumnHint?: string;
@@ -57,7 +64,8 @@ const EXTRA_PII_NAME = new RegExp(
   "(?:^|_)(?:first_?name|last_?name|middle_?name|full_?name|given_?name|surname|contact_?name|maiden_?name|" +
     "phone|mobile|cell|fax|address|address\\d|street|postal_?code|post_?code|zip(?:_?code)?|" +
     "birth_?date|birthday|national_?id|passport|tax_?id|ssn|nin|driver_?licen[cs]e|" +
-    "card|cvv|iban|account_?number|routing|password|passwd|secret|token|api_?key|ip_?address|geo|latitude|longitude)(?:$|_)",
+    "card|cvv|iban|account_?number|routing|password|passwd|secret|token|api_?key|ip_?address|geo|latitude|longitude|" +
+    "picture|photo|avatar|signature|selfie)(?:$|_)",
   "i"
 );
 const DEFAULT_PII_NAME = DEFAULT_PII_AUTO_TAG_PATTERNS.map((p) => new RegExp(p, "i"));
@@ -82,8 +90,14 @@ function luhn(digits: string): boolean {
   return sum % 10 === 0;
 }
 
+/** Identity numbers stay personal data even though they end in _id. */
+const IDENTITY_NUMBER = /(?:^|_)(?:national|tax|passport|ssn|nin|driver_?licen[cs]e|social_security|employee_?number)_?id$/i;
+
 function piiByName(column: string): string | undefined {
   const lower = column.toLowerCase();
+  // Keys (address_id, customer_id, id) point at rows; they are not personal data themselves,
+  // and flagging them would block every join on them.
+  if ((lower === "id" || lower.endsWith("_id")) && !IDENTITY_NUMBER.test(lower)) return undefined;
   if (DEFAULT_PII_NAME.some((re) => re.test(lower))) return "column name";
   if (EXTRA_PII_NAME.test(lower)) return "column name";
   return undefined;
@@ -136,11 +150,13 @@ export async function runInit(db: Queryable, opts: InitOptions): Promise<InitRes
       byKey.set(key, t);
     }
     const reason = piiByName(r.column_name);
+    const secret = SECRET_NAME.test(r.column_name);
     t.columns.push({
       name: r.column_name,
       type: r.data_type,
       ...(r.column_comment ? { comment: r.column_comment } : {}),
-      ...(reason ? { pii: { reason } } : {}),
+      ...(reason || secret ? { pii: { reason: secret ? "credential" : reason! } } : {}),
+      ...(secret ? { secret: true } : {}),
     });
   }
 
@@ -186,13 +202,30 @@ export async function runInit(db: Queryable, opts: InitOptions): Promise<InitRes
     }
   }
 
+  const publicCreateSchemas = (
+    await db.query<{ name: string }>(
+      `SELECT nspname AS name FROM pg_catalog.pg_namespace
+        WHERE nspname = ANY($1::text[]) AND pg_catalog.has_schema_privilege('public', oid, 'CREATE') ORDER BY 1`,
+      [schemas]
+    )
+  ).rows.map((r) => r.name);
+
   const tenantCounts = new Map<string, number>();
   for (const t of tables) for (const c of t.columns) if (TENANT_NAMES.includes(c.name.toLowerCase())) tenantCounts.set(c.name, (tenantCounts.get(c.name) ?? 0) + 1);
   const tenantColumnHint = [...tenantCounts.entries()].sort((a, b) => b[1] - a[1]).find(([, n]) => n >= 2)?.[0];
 
   const policyYaml = buildPolicyYaml(meta, tables, skipped, opts, tenantColumnHint);
-  const setupSql = buildSetupSql(meta.database, tables, opts);
-  return { database: meta.database, user: meta.user, tables, skipped, ...(tenantColumnHint ? { tenantColumnHint } : {}), policyYaml, setupSql };
+  const setupSql = buildSetupSql(meta.database, tables, opts, publicCreateSchemas);
+  return {
+    database: meta.database,
+    user: meta.user,
+    publicCreateSchemas,
+    tables,
+    skipped,
+    ...(tenantColumnHint ? { tenantColumnHint } : {}),
+    policyYaml,
+    setupSql,
+  };
 }
 
 function buildPolicyYaml(
@@ -202,7 +235,8 @@ function buildPolicyYaml(
   opts: InitOptions,
   tenantColumnHint: string | undefined
 ): string {
-  const names = tables.map((t) => t.name);
+  const baseNames = tables.filter((t) => t.kind === "table").map((t) => t.name);
+  const viewNames = tables.filter((t) => t.kind === "view").map((t) => t.name);
   const piiColumns: Record<string, string[]> = {};
   for (const t of tables) {
     const cols = t.columns.filter((c) => c.pii).map((c) => c.name);
@@ -222,11 +256,15 @@ function buildPolicyYaml(
     adhoc_sql: { enabled: true, allowed_roles: ["analyst", "admin"], default_limit: 100, max_rows: 1000 },
     roles: {
       public_viewer: { tables: [], ...(roles ? { pg_role: "mcp_viewer" } : {}) },
-      analyst: { tables: [...names], ...(roles ? { pg_role: "mcp_analyst" } : {}) },
-      admin: { tables: [...names], allow_pii: true, can_read_audit: true, ...(roles ? { pg_role: "mcp_admin" } : {}) },
+      analyst: { tables: [...baseNames], ...(roles ? { pg_role: "mcp_analyst" } : {}) },
+      admin: {
+        tables: [...baseNames],
+        ...(viewNames.length ? { views: [...viewNames] } : {}),
+        allow_pii: true, can_read_audit: true, ...(roles ? { pg_role: "mcp_admin" } : {}) },
     },
     pii: { columns: piiColumns },
   };
+  const secretLines = tables.flatMap((t) => t.columns.filter((c) => c.secret).map((c) => `${t.name}.${c.name}`));
   const piiLines = tables.flatMap((t) =>
     t.columns.filter((c) => c.pii).map((c) => `#   ${t.name}.${c.name}  (${c.pii!.reason})`)
   );
@@ -235,7 +273,13 @@ function buildPolicyYaml(
     `# from database '${meta.database}' (login '${meta.user}'), schemas: ${opts.schemas.join(", ")}.`,
     "#",
     "# REVIEW BEFORE USE. What this draft does:",
-    "#  - analyst: every table below, personal-data columns refused; admin: everything, plus the audit log.",
+    "#  - analyst: every table, personal-data columns refused; admin: everything, plus the audit log.",
+    ...(viewNames.length
+      ? [
+          `#  - Views (${viewNames.join(", ")}) are admin-only: a view can combine personal data from several`,
+          "#    tables under harmless-looking column names. Grant one to analysts only after checking its columns.",
+        ]
+      : []),
     `#  - ${roles ? "Each role runs as its own read-only database role (see the setup SQL)." : "Single read-only login: role differences are enforced by the gateway only."}`,
     `#  - Personal data flagged (${piiLines.length} column(s)); add any it missed, remove false alarms:`,
     ...(piiLines.length ? piiLines : ["#   (none found by name; consider --sample-pii)"]),
@@ -246,20 +290,36 @@ function buildPolicyYaml(
           "#    tenant_isolation and add row-level security; see docs/REFERENCE.md.",
         ]
       : []),
+    ...(secretLines.length
+      ? [
+          `#  - Credentials (${secretLines.join(", ")}) are granted to no database role, admins included;`,
+          "#    in roles mode the database refuses them even to admins.",
+        ]
+      : []),
     "#  - Next: describe business terms under `catalog:` and add certified `templates:` for common questions.",
     "",
   ].join("\n");
   return `${header}${stringify(doc, { lineWidth: 0 })}`;
 }
 
-function buildSetupSql(database: string, tables: InitTable[], opts: InitOptions): string {
+function buildSetupSql(database: string, tables: InitTable[], opts: InitOptions, publicCreateSchemas: string[]): string {
   const schemaList = opts.schemas.map(quoteIdent).join(", ");
   const lines: string[] = [
     `-- mcp-secure-db least-privilege setup for database ${quoteIdent(database)}, generated ${opts.generatedAt}.`,
     "-- Run once as the database owner, after reviewing it. It never grants write access.",
+    "-- It only adds grants: if these roles already have broader access from earlier setups,",
+    "-- revoke that first (for example REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM mcp_admin;).",
     "-- Replace CHANGE_ME with a strong password, and keep it out of source control.",
     "",
   ];
+  if (publicCreateSchemas.length) {
+    lines.push(
+      `-- WARNING: every login may create objects in ${publicCreateSchemas.join(", ")} (CREATE granted to PUBLIC).`,
+      "-- The gateway's login check refuses such a login. If no application relies on it, revoke it:",
+      ...publicCreateSchemas.map((s) => `-- REVOKE CREATE ON SCHEMA ${quoteIdent(s)} FROM PUBLIC;`),
+      ""
+    );
+  }
   if (opts.mode === "roles") {
     lines.push(
       "DO $$ BEGIN",
@@ -273,15 +333,23 @@ function buildSetupSql(database: string, tables: InitTable[], opts: InitOptions)
       "",
       `GRANT USAGE ON SCHEMA ${schemaList} TO mcp_viewer, mcp_analyst, mcp_admin;`,
       "",
-      "-- analyst: every column except personal data (the database refuses those too).",
+      "-- analyst: every table column except personal data (the database refuses those too); no views.",
     );
-    for (const t of tables) {
+    for (const t of tables.filter((x) => x.kind === "table")) {
       const cols = t.columns.filter((c) => !c.pii).map((c) => quoteIdent(c.name));
       const target = `${quoteIdent(t.schema)}.${quoteIdent(t.name)}`;
       if (cols.length) lines.push(`GRANT SELECT (${cols.join(", ")}) ON ${target} TO mcp_analyst;`);
     }
-    lines.push("", "-- admin: read everything, write nothing.");
-    for (const t of tables) lines.push(`GRANT SELECT ON ${quoteIdent(t.schema)}.${quoteIdent(t.name)} TO mcp_admin;`);
+    lines.push("", "-- admin: read everything except credentials (password hashes, tokens, keys), write nothing.");
+    for (const t of tables) {
+      const target = `${quoteIdent(t.schema)}.${quoteIdent(t.name)}`;
+      if (t.columns.some((c) => c.secret)) {
+        const cols = t.columns.filter((c) => !c.secret).map((c) => quoteIdent(c.name));
+        if (cols.length) lines.push(`GRANT SELECT (${cols.join(", ")}) ON ${target} TO mcp_admin;`);
+      } else {
+        lines.push(`GRANT SELECT ON ${target} TO mcp_admin;`);
+      }
+    }
     lines.push(
       "",
       "GRANT mcp_viewer, mcp_analyst, mcp_admin TO mcp_gateway;",

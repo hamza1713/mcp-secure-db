@@ -22,7 +22,11 @@ It writes two files:
 
 ## 2. Review the policy
 
-Read the comment block at the top of the policy. In particular:
+Read the comment block at the top of the policy. By default:
+- views are admin-only, because a view can combine personal data from several tables under harmless-looking column names;
+- credential columns (password hashes, tokens, keys) are granted to no database role, admins included.
+
+In particular:
 - add any personal-data columns it missed, and remove false alarms;
 - trim the table lists per role;
 - if several tables carry a customer or tenant column, consider tenant isolation (see `docs/REFERENCE.md`).

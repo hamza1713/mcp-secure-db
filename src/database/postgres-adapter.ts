@@ -264,6 +264,7 @@ export class PostgresQueryEngine implements QueryEngine {
       maxOffset: this.policy.adhocSql.maxOffset,
       allowedSchemas: this.options.allowedSchemas,
       extraAllowedViews: this.policy.extraAllowedViews,
+      allowedOperators: this.policy.adhocSql?.allowOperators ?? [],
       roleAllowedTables: this.options.roleTableAllowlist,
       tableMetadata: this.tableMetadata,
       piiColumns: this.allPiiColumns,

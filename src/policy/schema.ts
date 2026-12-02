@@ -427,6 +427,13 @@ export const AdhocSqlPolicySchema = z
     default_limit: z.number().int().min(1).max(1000).default(100),
     max_rows: z.number().int().min(1).max(5000).default(1000),
     max_offset: z.number().int().min(0).max(100000).default(10000),
+    /**
+     * PostgreSQL operators that are denied by default and may be allowed for this
+     * deployment: array/JSONB containment (@>, <@) and full-text match (@@). They can test
+     * what a JSON or text value contains, so only allow them when no such column holds
+     * personal data the role may not read. JSON arrows and regex operators stay denied.
+     */
+    allow_operators: z.array(z.enum(["@>", "<@", "@@"])).max(3).default([]),
   })
   .strict();
 
@@ -483,6 +490,7 @@ export const PolicyFileSchema = z
       default_limit: 100,
       max_rows: 1000,
       max_offset: 10000,
+      allow_operators: [],
     }),
     // Built-in roles (public_viewer, analyst, admin) always exist; any other key
     // declares a custom role.
