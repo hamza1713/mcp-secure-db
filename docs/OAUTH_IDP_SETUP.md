@@ -66,6 +66,26 @@ agents:
 
 Keycloak's standard token exchange does not add an `act` claim, so the gateway reads the agent from `azp` there. Providers that do emit `act` (nested for multi-hop delegation) are handled too; that path is covered by locally signed tokens in `tests/phase2-m1-agent-identity.test.ts` [E:CLAIM-082]. The live exchange runs in `tests/integration/oauth-token-exchange.test.ts`.
 
+### Approver client for the web approval page (Keycloak 26)
+
+The test realm has `mcp-approvals`, a confidential client with only the *Standard flow* (authorization code) enabled, PKCE method `S256`, redirect URI `http://localhost/approvals/callback`, an audience mapper for `mcp-secure-db-api` and the *User Realm Role* mapper. User `bob` (`db-admins`) approves on the page; the live sign-in through Keycloak's login form runs in `tests/integration/approval-page-keycloak.test.ts` [E:CLAIM-096].
+
+```bash
+MCP_SECURE_DB_APPROVAL_PAGE_URL=https://db-gateway.example.com/approvals
+MCP_SECURE_DB_APPROVAL_CLIENT_ID=mcp-approvals
+MCP_SECURE_DB_APPROVAL_CLIENT_SECRET=<client secret>
+MCP_SECURE_DB_APPROVAL_SESSION_KEY=<at least 32 random bytes, same on every replica>
+```
+
+```yaml
+approvals:
+  approver_clients: [mcp-approvals]   # the page's client must be listed when this is set
+agent_identity:
+  direct_clients: [mcp-console, mcp-approvals]   # needed when agents are configured
+```
+
+For other providers: register a web app with the authorization code flow and the redirect URI `<page URL>/callback`, and make its access tokens carry the gateway's audience. On Okta use the same custom authorization server; on Entra ID request the API's scope through `MCP_SECURE_DB_APPROVAL_SCOPES` (for example `openid api://<app>/.default`); on Auth0 pass the API identifier with `MCP_SECURE_DB_APPROVAL_AUTH_PARAMS={"audience":"<API identifier>"}`. These three are not yet verified. The approval checks also need an `auth_time` claim in the access token.
+
 ---
 
 ## Okta (not yet verified)

@@ -67,6 +67,15 @@ import {
 } from "./lifecycle/shutdown.js";
 import type { OAuthProvider } from "mcp-use/oauth";
 import {
+  APPROVAL_PAGE_PATH,
+  ApprovalPageConfigError,
+  readApprovalPageConfigFromEnv,
+  readExtraAuthParams,
+  registerApprovalPage,
+  type ApprovalPageConfig,
+  type PageAuth,
+} from "./security/approval-page.js";
+import {
   createSecureDbOAuthProvider,
   OAuthConfigError,
   readOAuthConfigFromEnv,
@@ -97,6 +106,13 @@ export interface CreateSecureMcpServerOptions {
   rateLimitStore?: RateLimitStore;
   /** Store for approvals and break-glass (defaults from the policy). */
   approvalStore?: ApprovalStore;
+  /**
+   * Web approval page (defaults to MCP_SECURE_DB_APPROVAL_PAGE_URL and related
+   * settings; null turns it off). Needs OAuth and approval rules.
+   */
+  approvalPage?: ApprovalPageConfig | null;
+  /** Fetch used by the approval page for the token endpoint (tests). */
+  approvalPageFetch?: typeof fetch;
   /** Clock in ms (tests). */
   now?: () => number;
   /** OpenTelemetry export (defaults to MCP_SECURE_DB_OTEL_ENABLED settings). */
@@ -368,6 +384,40 @@ export function createSecureMcpServer(
     logging: { enabled: requestLogEnabled() },
   } as ConstructorParameters<typeof MCPServer>[0]) as MCPServer;
   const oauthEnabled = Boolean(oauthProvider);
+
+  // Web approval page: people sign in at the IdP and decide pending requests.
+  const approvalPage =
+    options.approvalPage === undefined ? readApprovalPageConfigFromEnv() : options.approvalPage;
+  if (approvalPage) {
+    if (!approvalStore) {
+      throw new ApprovalPageConfigError(
+        "the approval page needs approval rules in the policy (approvals.rules)."
+      );
+    }
+    if (!oauthProvider) {
+      throw new ApprovalPageConfigError(
+        "the approval page needs OAuth (MCP_SECURE_DB_OAUTH_ISSUER) so approvers sign in at the identity provider."
+      );
+    }
+    const allowed = policy.approvals.approverClients;
+    if (allowed.length > 0 && !allowed.includes(approvalPage.clientId)) {
+      throw new ApprovalPageConfigError(
+        `MCP_SECURE_DB_APPROVAL_CLIENT_ID '${approvalPage.clientId}' must be listed in approvals.approver_clients.`
+      );
+    }
+    // With agent handling on, the page's own client must be a person's app, or
+    // its sign-ins would be read as an agent (and agents cannot approve).
+    if (
+      policy.agentIdentity.enabled &&
+      !policy.agentIdentity.directClients.includes(approvalPage.clientId)
+    ) {
+      throw new ApprovalPageConfigError(
+        `MCP_SECURE_DB_APPROVAL_CLIENT_ID '${approvalPage.clientId}' must be listed in agent_identity.direct_clients.`
+      );
+    }
+  }
+  const approvalUrl = (id: string) =>
+    approvalPage ? `${approvalPage.pageUrl.origin}${APPROVAL_PAGE_PATH}?id=${id}` : undefined;
 
   /**
    * Tool/resource/prompt callbacks receive the provider-mapped identity
@@ -668,6 +718,20 @@ export function createSecureMcpServer(
       "Another person with approval rights must approve it with approve_query. Then call the same tool again with the same arguments plus approval_id.",
   };
 
+  /** ApprovalRequired body fields for a pending request: next step, plus the page link when enabled. */
+  function pendingGuidance(level: ApprovalRecord["level"], id: string) {
+    const url = level === "confirm" ? undefined : approvalUrl(id);
+    if (!url) return { next_step: NEXT_STEP[level] };
+    const who =
+      level === "user_step_up"
+        ? "The user must approve it themselves on the approval page (or with approve_query from their own app), after a recent sign-in."
+        : "Another person with approval rights must approve it on the approval page (or with approve_query).";
+    return {
+      next_step: `${who} Share approval_url with them; do not open it on their behalf. Then call the same tool again with the same arguments plus approval_id.`,
+      approval_url: url,
+    };
+  }
+
   type GateResult = { ok: true } | { ok: false; response: any };
 
   let engineReady: Promise<void> | null = null;
@@ -786,7 +850,7 @@ export function createSecureMcpServer(
             level: rec.level,
             rules: rec.rules,
             expires_at: new Date(rec.expiresAt).toISOString(),
-            next_step: NEXT_STEP[rec.level],
+            ...pendingGuidance(rec.level, id),
           }),
         };
       }
@@ -830,6 +894,20 @@ export function createSecureMcpServer(
       "Queries held for approval, by level.",
       { level: match.level }
     );
+    if (match.level !== "confirm") {
+      void sendAlert({
+        event: "approval_requested",
+        approval_id: record.id,
+        level: match.level,
+        rules: match.rules,
+        principal: secCtx.principal,
+        role: secCtx.role,
+        agent_id: agentId ?? null,
+        tenant_id: secCtx.tenantId ?? null,
+        expires_at: new Date(record.expiresAt).toISOString(),
+        approval_url: approvalUrl(record.id) ?? null,
+      });
+    }
     return {
       ok: false,
       response: approvalError("ApprovalRequired", {
@@ -838,7 +916,7 @@ export function createSecureMcpServer(
         level: match.level,
         rules: match.rules,
         expires_at: new Date(record.expiresAt).toISOString(),
-        next_step: NEXT_STEP[match.level],
+        ...pendingGuidance(match.level, record.id),
       }),
     };
   }
@@ -1221,6 +1299,57 @@ export function createSecureMcpServer(
         },
       ],
     };
+  }
+
+  // ==========================================
+  // WEB APPROVAL PAGE (/approvals)
+  // ==========================================
+  if (approvalPage && oauthProvider) {
+    // Same verification as the /mcp gate: signature, issuer, audience/resource, expiry.
+    const pageResource = new URL(
+      oauthProvider.resource ?? new URL("/mcp", approvalPage.pageUrl.origin)
+    );
+    const pageVerifier = oauthProvider.createTokenVerifier(pageResource);
+    const meta = oauthProvider.oauthMetadata as { authorization_endpoint?: string; token_endpoint?: string };
+    if (!meta.authorization_endpoint || !meta.token_endpoint) {
+      throw new ApprovalPageConfigError(
+        "the approval page needs the identity provider's authorization and token endpoints."
+      );
+    }
+    registerApprovalPage(server, {
+      config: approvalPage,
+      authorizationEndpoint: meta.authorization_endpoint,
+      tokenEndpoint: meta.token_endpoint,
+      extraAuthParams: readExtraAuthParams(),
+      maxAuthAgeSeconds: policy.approvals.maxAuthAgeSeconds,
+      verifyAccessToken: async (token): Promise<PageAuth | null> => {
+        try {
+          const info = await pageVerifier.verifyAccessToken(token);
+          const mapped = oauthProvider.mapAuthInfo(info);
+          return {
+            ...(info.clientId ? { clientId: info.clientId } : {}),
+            permissions: mapped.permissions ?? [],
+            user: mapped.user,
+            payload: (mapped.payload ?? {}) as Record<string, unknown>,
+          };
+        } catch {
+          return null;
+        }
+      },
+      whoami: (ctx) => {
+        const secCtx = resolveAuthContext(undefined, ctx);
+        return {
+          principal: secCtx.principal,
+          role: secCtx.role,
+          authenticated: secCtx.authenticated && secCtx.role !== "unauthenticated",
+        };
+      },
+      listPending: (ctx) => handleListPendingApprovals({ limit: 50 }, ctx),
+      decide: (decision, args, ctx) => decide(decision, args, ctx),
+      log: (event, detail) => activeLogger.info({ event, ...detail }),
+      now: clock,
+      ...(options.approvalPageFetch ? { fetchImpl: options.approvalPageFetch } : {}),
+    });
   }
 
   // ==========================================
