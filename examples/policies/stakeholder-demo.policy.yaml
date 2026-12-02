@@ -1,0 +1,165 @@
+# Stakeholder demo policy: a multi-tenant B2B commerce platform on PostgreSQL
+# (docker-compose.demo.yml loads the data from docker/demo/postgres/init).
+#
+# What it shows:
+#   - tenant isolation: analysts see only their own company's rows (token claim -> RLS)
+#   - customer contact details returned masked, employee names and emails refused
+#   - pay data only as aggregates over groups of at least 5 employees, and only after
+#     a second person approves on the web approval page
+#   - large exports need the requester's own confirmation
+#   - prompt-injection text inside support tickets is redacted before the agent sees it
+#
+# Validate with:
+#   node dist/cli.js --validate-policy --config examples/policies/stakeholder-demo.policy.yaml
+version: 1
+
+engine:
+  type: postgres
+  connection_string_env: DATABASE_URL
+  allowed_schemas: [public]
+  statement_timeout_ms: 5000
+  max_connections: 10
+
+tenant_isolation:
+  enabled: true
+  require_tenant_id: true
+  pg_tenant_setting: app.tenant_id
+
+rate_limiting:
+  store: redis
+
+adhoc_sql:
+  enabled: true
+  allowed_roles: [analyst, approver, admin]
+  default_limit: 100
+  max_rows: 1000
+
+roles:
+  public_viewer:
+    tables: [products]
+    pg_role: mcp_viewer
+  # Business analysts at a tenant company (alice at Acme, carol at Globex).
+  analyst:
+    tables: [tenants, customers, products, orders, order_items, invoices, support_tickets, employees, salaries, web_events]
+    pg_role: mcp_analyst
+    pii_mode: transform
+    aggregate_only: true
+  # Team leads who approve other people's sensitive queries (bob at Acme).
+  approver:
+    tables: [tenants, customers, products, orders, order_items, invoices, support_tickets, employees, salaries, web_events]
+    pg_role: mcp_analyst
+    pii_mode: transform
+    aggregate_only: true
+    can_approve: true
+    rank: 25
+  # Platform administrator: all tenants, raw data, audit log.
+  admin:
+    tables: [tenants, customers, products, orders, order_items, invoices, support_tickets, employees, salaries, web_events]
+    pg_role: mcp_admin
+    allow_pii: true
+    can_read_audit: true
+    can_approve: true
+    bypass_tenant_requirement: true
+
+pii:
+  columns:
+    customers: [contact_name, contact_email, contact_phone]
+    employees: [full_name, work_email]
+  # Returned masked to roles with pii_mode: transform. Employee columns have no
+  # transform, so they stay refused (and the database role cannot read them either).
+  transforms:
+    customers.contact_name: redact       # [REDACTED]
+    customers.contact_email: email       # e***@bluefoods.example.com
+    customers.contact_phone: last4       # ****2648
+
+# Pay columns are named base_pay/annual_bonus, so they are not auto-tagged as PII.
+# They are protected instead by aggregate-only access with a minimum group size,
+# plus a second-person approval rule below.
+aggregates:
+  min_group_size: 5
+  tables:
+    salaries: { entity_key: employee_id }
+
+approvals:
+  ttl_seconds: 900
+  approver_clients: [mcp-approvals]
+  max_auth_age_seconds: 600
+  rules:
+    - name: pay_data_needs_second_person
+      level: second_person
+      when: { tables: [salaries] }
+    - name: large_export_needs_confirmation
+      level: confirm
+      when: { row_limit_above: 500 }
+
+injection_scan:
+  mode: redact
+  boundary_markers: true
+
+templates:
+  - name: monthly_revenue
+    description: "Certified: monthly order count and revenue (cancelled orders excluded) from a start date"
+    allowed_roles: [analyst, approver, admin]
+    sql: >-
+      SELECT date_trunc('month', order_date) AS month,
+             COUNT(*) AS orders,
+             SUM(total_amount) AS revenue
+      FROM orders
+      WHERE status <> 'cancelled'
+        AND order_date >= CAST(:since AS date)
+      GROUP BY date_trunc('month', order_date)
+      ORDER BY month
+      LIMIT 36
+    parameters:
+      since:
+        type: string
+        description: "First day to include, as YYYY-MM-DD"
+        max_length: 10
+        default: "2026-01-01"
+
+  - name: top_customers_by_revenue
+    description: "Certified: customers ranked by revenue (cancelled orders excluded) since a date"
+    allowed_roles: [analyst, approver, admin]
+    sql: >-
+      SELECT c.company_name, c.segment, c.country,
+             COUNT(o.order_id) AS orders,
+             SUM(o.total_amount) AS revenue
+      FROM orders o
+      JOIN customers c ON c.customer_id = o.customer_id
+      WHERE o.status <> 'cancelled'
+        AND o.order_date >= CAST(:since AS date)
+      GROUP BY c.company_name, c.segment, c.country
+      ORDER BY revenue DESC
+      LIMIT 20
+    parameters:
+      since:
+        type: string
+        description: "First day to include, as YYYY-MM-DD"
+        max_length: 10
+        default: "2026-01-01"
+
+  - name: overdue_invoices_by_segment
+    description: "Certified: count and value of overdue invoices per customer segment"
+    allowed_roles: [analyst, approver, admin]
+    sql: >-
+      SELECT c.segment,
+             COUNT(*) AS overdue_invoices,
+             SUM(i.amount) AS overdue_amount
+      FROM invoices i
+      JOIN orders o ON o.order_id = i.order_id
+      JOIN customers c ON c.customer_id = o.customer_id
+      WHERE i.status = 'overdue'
+      GROUP BY c.segment
+      ORDER BY overdue_amount DESC
+      LIMIT 10
+
+  - name: support_backlog
+    description: "Certified: open support tickets per priority and category"
+    allowed_roles: [analyst, approver, admin]
+    sql: >-
+      SELECT priority, category, COUNT(*) AS open_tickets
+      FROM support_tickets
+      WHERE closed_at IS NULL
+      GROUP BY priority, category
+      ORDER BY open_tickets DESC
+      LIMIT 50

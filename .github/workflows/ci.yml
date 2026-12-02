@@ -194,3 +194,40 @@ jobs:
       - name: Stop the stack
         if: always()
         run: docker compose -f docker-compose.load.yml down -v
+
+  demo-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Start the stakeholder demo stack (gateway, PostgreSQL, Redis, Keycloak)
+        run: pnpm demo:up
+
+      - name: Run the end-to-end demo checks through the MCP endpoint
+        run: pnpm demo:smoke
+
+      - name: Verify the audit hash chain written during the checks
+        run: docker compose -f docker-compose.demo.yml exec -T gateway node dist/cli.js --verify-audit
+
+      - name: Show service logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.demo.yml logs --tail 100
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.demo.yml down -v
