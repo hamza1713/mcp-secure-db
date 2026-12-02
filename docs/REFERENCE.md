@@ -390,6 +390,8 @@ Works with any identity provider that issues signed JWT access tokens and publis
 
 Only the highest mapped role is granted; unmapped values are ignored, so a valid token with no mapped role gets `whoami` only. Incomplete or insecure OAuth settings stop the server at startup rather than running without authentication. The `stdio` transport ignores OAuth because its trust comes from the local launching process.
 
+If the identity provider cannot be reached to verify a token (signing-key fetch timed out, connection refused, or a non-200 key set), the request is refused with `500` and `{"error":"server_error","error_description":"The identity provider could not be reached to verify the access token. ..."}` instead of a bare "Internal Server Error". The gateway also logs an `identity_provider_unavailable` warning and increments `mcp_secure_db_identity_provider_unavailable_total`. Invalid tokens still get `401`. A `503` would be more precise, but the MCP SDK's bearer check, which mcp-use runs before any gateway middleware, maps OAuth errors only to `401`, `403`, `500` or `400`.
+
 | Credentials | Resolved Role | Allowed Tools |
 | :--- | :--- | :--- |
 | *(Missing or invalid)* | `unauthenticated` | `whoami` only (all data and catalog calls denied and logged) [E:CLAIM-017] |

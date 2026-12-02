@@ -217,7 +217,7 @@ function buildRoleAccessForPolicy(policy: ResolvedPolicy): {
  * Builds the OAuth provider from MCP_SECURE_DB_OAUTH_* settings, rejecting a role
  * map that targets a role the active policy does not define.
  */
-function oauthProviderForPolicy(policy: ResolvedPolicy) {
+function oauthProviderForPolicy(policy: ResolvedPolicy, onIdentityProviderUnavailable?: (error: unknown) => void) {
   const config = readOAuthConfigFromEnv();
   if (!config) return undefined;
   const unknown = [...new Set(Object.values(config.roleMap))].filter(
@@ -228,7 +228,7 @@ function oauthProviderForPolicy(policy: ResolvedPolicy) {
       `MCP_SECURE_DB_OAUTH_ROLE_MAP targets role(s) not defined in the policy: ${unknown.join(", ")}.`
     );
   }
-  return createSecureDbOAuthProvider(config);
+  return createSecureDbOAuthProvider(config, { onIdentityProviderUnavailable });
 }
 
 /**
@@ -370,7 +370,18 @@ export function createSecureMcpServer(
 
   const oauthProvider =
     options.oauth === undefined
-      ? oauthProviderForPolicy(policy)
+      ? oauthProviderForPolicy(policy, (error) => {
+          // The request is refused either way; record why, so operators see the real cause.
+          activeMetrics.incCounter(
+            "mcp_secure_db_identity_provider_unavailable_total",
+            "Requests refused because the identity provider could not be reached to verify the token.",
+            {}
+          );
+          activeLogger.warn({
+            event: "identity_provider_unavailable",
+            detail: `Token verification could not reach the identity provider: ${(error as Error)?.message ?? String(error)}`,
+          });
+        })
       : options.oauth ?? undefined;
 
   // ServerConfig's OAuth branch is generic over the user type; the instance is
