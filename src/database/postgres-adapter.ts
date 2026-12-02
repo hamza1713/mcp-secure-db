@@ -306,13 +306,17 @@ export class PostgresQueryEngine implements QueryEngine {
         row_estimate: string;
         column_name: string;
         data_type: string;
+        table_comment: string | null;
+        column_comment: string | null;
       }>(
         `
         SELECT
           c.relname AS table_name,
           GREATEST(0, c.reltuples::bigint)::text AS row_estimate,
           a.attname AS column_name,
-          pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+          pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+          pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment,
+          pg_catalog.col_description(c.oid, a.attnum) AS column_comment
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
@@ -336,10 +340,15 @@ export class PostgresQueryEngine implements QueryEngine {
             name: lowerTbl,
             rowCount: Number(r.row_estimate) || 0,
             columns: [],
+            ...(r.table_comment ? { description: r.table_comment } : {}),
           };
           byTable.set(lowerTbl, entry);
         }
-        entry.columns.push({ name: r.column_name, type: r.data_type });
+        entry.columns.push({
+          name: r.column_name,
+          type: r.data_type,
+          ...(r.column_comment ? { description: r.column_comment } : {}),
+        });
       }
 
       const classified = classifyTableMetadataWithPolicy(

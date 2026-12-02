@@ -50,11 +50,12 @@ Database-side controls, independent of the gateway (`docker/demo/postgres/init/0
 - **Pay data:** `salaries` is readable only as aggregates over groups of at least five employees, and each query needs a second person's approval on the web page.
 - **Large exports:** asking for more than 500 rows needs the requester's own confirmation.
 - **Untrusted text:** returned rows are wrapped in boundary markers, and cells that look like prompt injection are redacted.
-- **Certified templates:** `monthly_revenue`, `top_customers_by_revenue`, `overdue_invoices_by_segment`, `support_backlog`.
+- **Curated context:** business definitions (revenue, overdue, open ticket) in the policy `catalog`, on top of the database's `COMMENT ON` descriptions.
+- **Certified templates** with owners and sample questions, also listed in `examples://queries`: `monthly_revenue`, `top_customers_by_revenue`, `overdue_invoices_by_segment`, `support_backlog`.
 
 ## What `pnpm demo:smoke` checks
 
-Unauthenticated calls refused; identity and tenant taken from the token; a certified template answers; Acme and Globex see different data and only their own; the admin sees all tenants; contact details masked; employee names refused; writes refused; individual pay refused; injected ticket text redacted; a pay query held for a second person; approval refused from a non-approver app; bob signs in through Keycloak's login form and approves on the web page; the approved query runs once and the approval cannot be reused; metrics need their token. CI runs the same checks on every pull request (`demo-smoke` job) and then verifies the audit hash chain.
+Unauthenticated calls refused; identity and tenant taken from the token; a certified template answers; the catalog explains business terms (policy definitions first, then the database's own comments); the role's certified example queries are served; Acme and Globex see different data and only their own; the admin sees all tenants; contact details masked; employee names refused; writes refused; individual pay refused; injected ticket text redacted; a pay query held for a second person; approval refused from a non-approver app; bob signs in through Keycloak's login form and approves on the web page; the approved query runs once and the approval cannot be reused; metrics need their token. CI runs the same checks on every pull request (`demo-smoke` job) and then verifies the audit hash chain.
 
 ## Notes
 

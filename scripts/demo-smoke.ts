@@ -138,6 +138,27 @@ async function main(): Promise<number> {
     return `${rows.length} months of revenue`;
   });
 
+  await check("Catalog explains business terms (policy text, then database comments)", async () => {
+    const info = JSON.parse((await call(alice, "describe_table", { table_name: "orders" })).content[0].text) as {
+      description: string;
+      columns: Array<{ name: string; description: string }>;
+    };
+    const col = (n: string) => info.columns.find((c) => c.name === n)?.description ?? "";
+    expect(info.description.startsWith("Customer orders. Revenue means"), `table: ${info.description}`);
+    expect(col("total_amount").includes("exclude cancelled"), `policy column: ${col("total_amount")}`);
+    expect(col("status").startsWith("Order status:"), `database comment: ${col("status")}`);
+    return "orders: policy definition + PostgreSQL COMMENT ON";
+  });
+
+  await check("Certified example queries are served for the role", async () => {
+    const res = await rpc("resources/read", { uri: "examples://queries" }, alice);
+    const text = await res.text();
+    const line = text.trim().startsWith("{") ? text : text.split(/\r?\n/).filter((l) => l.startsWith("data:")).pop()!.slice(5);
+    const body = JSON.parse(JSON.parse(line).result.contents[0].text) as { queries: Array<{ tool: string; certified: boolean }> };
+    expect(body.queries.length === 4 && body.queries.every((q) => q.certified), JSON.stringify(body.queries.map((q) => q.tool)));
+    return body.queries.map((q) => q.tool).join(", ");
+  });
+
   await check("Tenants see only their own data (Acme vs Globex)", async () => {
     const q = { query: "SELECT COUNT(DISTINCT tenant_id) AS tenants, SUM(total_amount) AS revenue FROM orders" };
     const [a] = rowsOf(await call(alice, "execute_analytical_sql", q));
