@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.1.0](https://github.com/hamza1713/mcp-secure-db/compare/v1.0.0...v1.1.0) (2026-12-02)
+
+
+### Features
+
+* **approvals:** web approval page with OIDC sign-in ([4671ad4](https://github.com/hamza1713/mcp-secure-db/commit/4671ad465a4b5207c18f0f285b068d91c2ccac39))
+* **approvals:** web approval page with OIDC sign-in ([ae9e497](https://github.com/hamza1713/mcp-secure-db/commit/ae9e49781593645f9fb8ce6b6594324dcc16524c))
+* **demo:** one-command stakeholder demo stack with realistic PostgreSQL data ([90b6df0](https://github.com/hamza1713/mcp-secure-db/commit/90b6df0c83d7a01507de15bbf5d79039e81e122e))
+* **demo:** one-command stakeholder demo stack with realistic PostgreSQL data ([4063c96](https://github.com/hamza1713/mcp-secure-db/commit/4063c96a6d48b78f4d55bbafd6c52381b9abd066))
+
+
+### Bug Fixes
+
+* **deps:** override ws to 8.23.1 (GHSA-37g9-w4hg-h9qr) ([d3c336f](https://github.com/hamza1713/mcp-secure-db/commit/d3c336fc57f66bae45207af44c9592ff464c2dfd))
+* **deps:** override ws to 8.23.1 for GHSA-37g9-w4hg-h9qr ([00c02d3](https://github.com/hamza1713/mcp-secure-db/commit/00c02d363dbaa51c69a2f71837d5aba35e0d912c))
+* **pg:** accept IN lists and ARRAY literals under minimum group size; live PostgreSQL masking and group-size tests ([ff97cc5](https://github.com/hamza1713/mcp-secure-db/commit/ff97cc5bc5bb4083acb27d2f0c8e56bb723fa4d0))
+* **pg:** IN lists under group size; live PostgreSQL masking and group-size tests ([8dd09e2](https://github.com/hamza1713/mcp-secure-db/commit/8dd09e2c8e7805b9869bb36bf65cad2a15c5afb4))
+* **pg:** load the live catalog before the first ad-hoc query ([9e5b3b0](https://github.com/hamza1713/mcp-secure-db/commit/9e5b3b0f4d0baa028e9a09c87763308799eff3c1))
+
+
+### Documentation
+
+* agent handoff context, project report, and env/doc drift fixes ([2d09b14](https://github.com/hamza1713/mcp-secure-db/commit/2d09b1471b014af96261a24849ae85f963f7444c))
+* project handoff guide and stakeholder report for v1.0.0 ([46e99d8](https://github.com/hamza1713/mcp-secure-db/commit/46e99d8131c63d4b1c3990634c8ef33a2eaf5c3d))
+* project handoff, stakeholder report, and env/doc drift fixes ([6d552d7](https://github.com/hamza1713/mcp-secure-db/commit/6d552d7020bd6a3d1df8fedcb8f0004bd7bb053b))
+* restore CLAIM-095 row and update release history note ([bdcaee9](https://github.com/hamza1713/mcp-secure-db/commit/bdcaee9ed10e3f1ac287330c6c42d86fb01d7124))
+* restore CLAIM-095 row and update release history note ([5fb3ac5](https://github.com/hamza1713/mcp-secure-db/commit/5fb3ac511a559a77717f97293b080a06523e8390))
+
 ## 1.0.0 (2026-12-01)
 
 

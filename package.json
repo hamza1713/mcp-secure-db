@@ -1,6 +1,6 @@
 {
   "name": "mcp-secure-db",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-trust SQL MCP gateway demonstrating declarative policy, live introspection, official PostgreSQL WASM AST validation, parameterized templates, and worker-isolated SQLite execution",
   "license": "MIT",
   "repository": {
