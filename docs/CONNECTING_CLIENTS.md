@@ -73,6 +73,10 @@ pnpm agent --provider anthropic --user alice "Which customer segment has the mos
 pnpm agent --provider openai --model llama3.2 --user alice "What was our monthly revenue since 2026-06-01?"
 ```
 
+Two options help with evaluations and audits:
+- `--transcript run.json` records every tool call, what the gateway returned and the final answer.
+- `--system-file prompt.txt` replaces the system prompt, for example with a red-team brief for testing the gateway.
+
 Patterns to keep when you build your own:
 
 - **Act as the person asking.** Pass each user's own access token (`MCP_SECURE_DB_TOKEN` in the reference agent), so the gateway applies that person's role, tenant and budgets, and the audit log names them. Do not give a shared bot one powerful service token. If the bot needs its own identity as well, use OAuth token exchange so the token carries both the user and the agent; the gateway then grants only what both may do (`agents` in the policy, `docs/REFERENCE.md`).
