@@ -53,8 +53,8 @@ flowchart LR
     L[("Audit log<br/>tamper-evident")]
 
     C -- "question (MCP)" --> A
+    DB ~~~ R["Answer: masked rows,<br/>marked untrusted"]
     V -- "safe query" --> DB
-    DB -- "masked rows,<br/>marked untrusted" --> C
     IDP -. "tokens" .-> A
     B -. "sensitive?" .-> H
     G -. "every decision" .-> L
