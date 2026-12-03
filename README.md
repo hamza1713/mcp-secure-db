@@ -41,34 +41,23 @@ mcp-secure-db is the control point between agents and data. **Security is enforc
 
 ```mermaid
 flowchart LR
-    subgraph clients["AI clients"]
-        direction TB
-        A1["ChatGPT · claude.ai<br/>remote connectors"]
-        A2["Claude Desktop · Claude Code<br/>Cursor · VS Code"]
-        A3["Your own agent<br/>or RAG assistant"]
+    C["AI clients<br/>ChatGPT · Claude · Cursor<br/>or your own agent"]
+    subgraph G["mcp-secure-db gateway"]
+        direction LR
+        A["Who is asking?<br/>verified sign-in"] --> B["What may they see?<br/>role · tenant · personal data"]
+        B --> V["Is the SQL safe?<br/>parsed, read-only"]
     end
+    DB[("Your database<br/>read-only roles<br/>row-level security")]
+    IDP["Identity provider<br/>Keycloak · Okta · Entra ID"]
+    H["Approver<br/>web console"]
+    L[("Audit log<br/>tamper-evident")]
 
-    subgraph gateway["mcp-secure-db gateway"]
-        direction TB
-        G1["Identity<br/>OAuth / OIDC tokens"]
-        G2["Policy<br/>roles · tenants · personal data"]
-        G3["SQL validator<br/>parsed syntax tree"]
-        G4["Approvals<br/>a person decides"]
-        G5["Result checks<br/>masking · injection scan"]
-        G6[("Audit log<br/>hash-chained")]
-    end
-
-    IDP["Your identity provider<br/>Keycloak · Okta · Entra ID · Auth0"]
-    DB[("Your database<br/>read-only roles + row-level security")]
-    CON["Web console<br/>approvals · activity"]
-
-    clients -- "MCP" --> G1
-    G1 --> G2 --> G3 --> DB
-    G2 -. "sensitive" .-> G4
-    DB --> G5 -- "untrusted-data envelope" --> clients
-    G1 -. "verify token" .-> IDP
-    G4 --- CON
-    G2 -. "every decision" .-> G6
+    C -- "question (MCP)" --> A
+    V -- "safe query" --> DB
+    DB -- "masked rows,<br/>marked untrusted" --> C
+    IDP -. "tokens" .-> A
+    B -. "sensitive?" .-> H
+    G -. "every decision" .-> L
 ```
 
 | | What you get | Evidence |
