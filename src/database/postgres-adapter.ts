@@ -36,6 +36,7 @@ import {
   TableSchemaInfo,
 } from "./query-engine.js";
 import { disambiguateColumnNames } from "./row-utils.js";
+import { checkPostgresLogin, formatLoginReport, type LoginCheckReport } from "./pg-login-check.js";
 import { TenantContextRequiredError } from "../security/template-engine.js";
 import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
 import { applyPiiTransforms, readTokenizeKey, Tokenizer } from "../security/pii-transform.js";
@@ -198,6 +199,9 @@ export class PostgresQueryEngine implements QueryEngine {
       if (!pgRole && roleDef.tables.length === 0 && roleDef.views.length === 0) {
         continue; // role grants nothing on this engine
       }
+      if (!pgRole && !this.roleSwitching()) {
+        continue; // single read-only login: no role switch, so no pg_role needed
+      }
       if (!SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
         throw new Error(
           `ConfigurationError: invalid PostgreSQL role identifier '${pgRole}'.`
@@ -260,6 +264,7 @@ export class PostgresQueryEngine implements QueryEngine {
       maxOffset: this.policy.adhocSql.maxOffset,
       allowedSchemas: this.options.allowedSchemas,
       extraAllowedViews: this.policy.extraAllowedViews,
+      allowedOperators: this.policy.adhocSql?.allowOperators ?? [],
       roleAllowedTables: this.options.roleTableAllowlist,
       tableMetadata: this.tableMetadata,
       piiColumns: this.allPiiColumns,
@@ -375,9 +380,42 @@ export class PostgresQueryEngine implements QueryEngine {
     }
 
     if (this.policy.mode === "file") {
-      await this.verifyRoleMemberships();
+      // Refuse to run on a login that could change data or read past its grants.
+      const report = await this.checkLogin();
+      if (!report.ok) {
+        throw new Error(`ConfigurationError: unsafe database login.\n${formatLoginReport(report)}`);
+      }
+      if (this.roleSwitching()) await this.verifyRoleMemberships();
       await this.introspectSchema();
       this.catalogLoaded = true;
+    }
+  }
+
+  private roleSwitching(): boolean {
+    return this.policy.engine?.roleSwitching !== false;
+  }
+
+  /** The login safety check (also behind `--doctor`). Read-only catalog queries. */
+  public async checkLogin(): Promise<LoginCheckReport> {
+    const client = await this.pool.connect();
+    try {
+      const targetRoles = this.roleSwitching()
+        ? [
+            ...new Set(
+              Object.values(this.grantPolicies())
+                .filter((r) => r.tables.length > 0 || r.views.length > 0)
+                .map((r) => r.pgRole)
+                .filter(Boolean)
+            ),
+          ]
+        : [];
+      return await checkPostgresLogin(client, {
+        schemas: this.options.allowedSchemas,
+        mode: this.roleSwitching() ? "roles" : "single_login",
+        targetRoles,
+      });
+    } finally {
+      client.release();
     }
   }
 
@@ -456,6 +494,17 @@ export class PostgresQueryEngine implements QueryEngine {
     role: Exclude<UserRole, "unauthenticated">
   ): string[] {
     const grants = this.grantPolicies();
+    const quotedSchemaList = this.options.allowedSchemas.map((s) => `"${s}"`).join(", ");
+    if (!this.roleSwitching()) {
+      // Single read-only login: no role switch; the login's own grants apply to every role.
+      return [
+        "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ",
+        `SET LOCAL statement_timeout = '${this.options.statementTimeoutMs}ms'`,
+        `SET LOCAL lock_timeout = '500ms'`,
+        `SET LOCAL idle_in_transaction_session_timeout = '${this.options.idleTimeoutMs}ms'`,
+        `SET LOCAL search_path = ${quotedSchemaList}, pg_temp`,
+      ];
+    }
     const pgRole =
       (Object.hasOwn(grants, role) ? grants[role].pgRole : "") ||
       (Object.hasOwn(PG_ROLE_FOR, role) ? PG_ROLE_FOR[role] : "");

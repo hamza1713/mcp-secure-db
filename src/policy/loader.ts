@@ -313,6 +313,8 @@ export interface ResolvedPolicy {
     allowedSchemas: string[];
     statementTimeoutMs: number;
     maxConnections: number;
+    /** PostgreSQL: SET LOCAL ROLE per query (true) or one read-only login (false). */
+    roleSwitching: boolean;
     workerPoolSize: number;
     ssl?: boolean | { rejectUnauthorized?: boolean };
   };
@@ -328,6 +330,8 @@ export interface ResolvedPolicy {
     defaultLimit: number;
     maxRows: number;
     maxOffset: number;
+    /** Denied-by-default PostgreSQL operators this deployment allows (adhoc_sql.allow_operators). */
+    allowOperators: string[];
   };
   /** Every authenticated role: the built-ins plus custom roles from the policy. */
   roles: Record<string, ResolvedRolePolicy>;
@@ -612,6 +616,7 @@ export function resolvePolicyObject(
       allowedSchemas: doc.engine.allowed_schemas.map((s) => s.toLowerCase()),
       statementTimeoutMs: doc.engine.statement_timeout_ms,
       maxConnections: doc.engine.max_connections,
+      roleSwitching: doc.engine.role_switching,
       workerPoolSize: doc.engine.worker_pool_size,
       ssl: doc.engine.ssl,
     },
@@ -627,6 +632,7 @@ export function resolvePolicyObject(
       defaultLimit: doc.adhoc_sql.default_limit,
       maxRows: doc.adhoc_sql.max_rows,
       maxOffset: doc.adhoc_sql.max_offset,
+      allowOperators: [...doc.adhoc_sql.allow_operators],
     },
     roles,
     grants,
@@ -743,6 +749,7 @@ export function buildDefaultDemoPolicy(
       allowedSchemas: ["public"],
       statementTimeoutMs: engineType === "postgres" ? 3000 : 5000,
       maxConnections: 10,
+      roleSwitching: true,
       workerPoolSize: 1,
     },
     tenantIsolation: {
@@ -757,6 +764,7 @@ export function buildDefaultDemoPolicy(
       defaultLimit: SQL_LIMITS.defaultLimit,
       maxRows: SQL_LIMITS.maxRows,
       maxOffset: SQL_LIMITS.maxOffset,
+      allowOperators: [],
     },
     roles: demoRoles,
     grants: deriveGrants(demoRoles),

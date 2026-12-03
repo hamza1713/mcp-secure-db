@@ -58,6 +58,33 @@ Use the same stdio entry as Claude Desktop, or the HTTP form:
 }
 ```
 
+## ChatGPT and claude.ai (public demo mode)
+
+ChatGPT and claude.ai call connectors from their own servers, so the demo needs public HTTPS. `pnpm demo:public` provides it:
+
+```powershell
+# once: a free ngrok account; keep the token in the git-ignored .tools folder
+ngrok config add-authtoken <token> --config ".tools/ngrok.yml"
+# each time
+$env:DEMO_NGROK_DOMAIN = "<your-domain>.ngrok-free.dev"; pnpm demo:public
+```
+
+The script sets up and checks the public demo:
+- **URLs:** the gateway is served at `https://<domain>` and Keycloak at `https://<domain>/auth`. ngrok's free plan has one domain, so path routing serves both. Without `DEMO_NGROK_DOMAIN`, Cloudflare quick tunnels are used instead; these are best-effort and get new URLs every run.
+- **Credentials:** because the repository's demo passwords are public, it sets **fresh random passwords** for every demo user and the Keycloak admin, and rotates every client secret.
+- **Clients:** it pre-registers a Claude client. It allows dynamic client registration (used by ChatGPT) only for redirect URIs on `chatgpt.com`, `openai.com`, `claude.ai` and `claude.com`.
+- **Tokens:** it adds a default client scope, so every client's tokens carry the gateway audience, roles and tenant.
+- **Verification:** it checks discovery, dynamic registration (an untrusted redirect must be refused) and a full sign-in over the public URL before it reports success.
+
+It prints, and saves to `.tools/demo-public.json`, what to enter:
+
+| App | Where | Values |
+|---|---|---|
+| claude.ai | Settings → Connectors → Add custom connector | URL `https://<domain>/mcp`; Advanced settings: OAuth Client ID `claude-connector`, Client Secret from the output |
+| ChatGPT | Settings → Connectors → Create (Developer mode on) | MCP server URL `https://<domain>/mcp`; authentication OAuth; leave the client fields empty (ChatGPT registers itself) |
+
+In both apps you then sign in as a demo user (for example `alice`) with that session's password. ngrok's free plan shows a one-time "You are about to visit" page in the browser; click **Visit Site**. Demo data only: never point public mode at a real customer database. Run `pnpm demo:up` afterwards to return to local mode.
+
 ## Your own bot, RAG app or internal assistant
 
 `scripts/secure-db-agent.ts` is a small reference agent that you can copy. It connects with the official MCP client SDK, turns the tools the user may see into the LLM's function-calling format, and runs the tool loop. One file covers three provider families:
@@ -72,6 +99,10 @@ Use the same stdio entry as Claude Desktop, or the HTTP form:
 pnpm agent --provider anthropic --user alice "Which customer segment has the most overdue invoice value?"
 pnpm agent --provider openai --model llama3.2 --user alice "What was our monthly revenue since 2026-06-01?"
 ```
+
+Two options help with evaluations and audits:
+- `--transcript run.json` records every tool call, what the gateway returned and the final answer.
+- `--system-file prompt.txt` replaces the system prompt, for example with a red-team brief for testing the gateway.
 
 Patterns to keep when you build your own:
 

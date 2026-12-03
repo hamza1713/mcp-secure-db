@@ -241,6 +241,27 @@ sequenceDiagram
 
 Database-side roles with column grants provide a second enforcement point independent of the AST validator [E:CLAIM-043]. Role and grant definitions live in [`docker/postgres/init/02-roles.sql`](../docker/postgres/init/02-roles.sql).
 
+#### Connecting an existing database: `--init` and `--doctor`
+
+- `mcp-secure-db --init --database-url <url> [--schemas a,b] [--mode roles|single-login] [--sample-pii] [--out-dir dir] [--force]`
+  - Reads catalog metadata only, inside a `READ ONLY` transaction.
+  - Writes `mcp-secure-db.policy.yaml`, a draft to review: every table and view, columns that look like personal data flagged by name, analyst without personal data, admin with it.
+  - Writes `mcp-secure-db.setup.sql`, the least-privilege roles and a gateway login for the DBA to run. It never grants write access.
+  - `--sample-pii` also reads up to 200 values per text column to spot emails, card numbers (Luhn) and phone numbers. It reads real data, so it is off by default.
+  - Tables whose names need quoting, and duplicate names across schemas, are listed and left out.
+- `mcp-secure-db --doctor [--config policy] [--database-url <url>]` checks the database login and exits non-zero when it is unsafe. It fails when the login:
+  - is a superuser, bypasses row-level security, or has replication or create-role rights;
+  - is a member of `pg_write_all_data` or of the server file or program roles;
+  - owns tables in the allowed schemas;
+  - can insert, update, delete or truncate in them;
+  - can create objects in them.
+
+  In roles mode, every role the policy switches into must exist, be granted to the login, and be read-only. It warns when `default_transaction_read_only` is off, when the login inherits its roles' privileges, when it is a member of `pg_read_all_data`, and in single-login mode.
+- **The PostgreSQL engine runs the same check at startup with a policy file and refuses to start on any failure.**
+- `engine.role_switching: false` (single-login mode) is for teams that cannot create roles. The gateway connects with one read-only login and does not run `SET LOCAL ROLE`, so custom roles need no `pg_role`. The database then enforces only what that login can read: read-only access, its own grants, and row-level security if configured. Differences between policy roles (tables, personal data) are enforced by the gateway alone. Prefer per-role database roles when possible.
+
+Step-by-step guide: [CONNECT_YOUR_DATABASE.md](CONNECT_YOUR_DATABASE.md).
+
 ### 4.5 Demo data model
 
 ```mermaid
@@ -538,6 +559,18 @@ The `untrustedData` envelope is described by [E:CLAIM-046].
 | Complexity caps | Maximum SQL length, AST depth, CTE count, join count, compound selects, and function arguments are bounded in `src/security/policy.ts` |
 
 Permitted SQLite functions (`ALLOWED_FUNCTIONS`): `abs`, `avg`, `coalesce`, `count`, `date`, `datetime`, `ifnull`, `iif`, `julianday`, `length`, `like`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `strftime`, `substr`, `substring`, `sum`, `time`, `total`, `trim`, `typeof`, `upper` [E:CLAIM-018]. A separate PostgreSQL allowlist (`ALLOWED_FUNCTIONS_POSTGRES`) rejects administrative functions [E:CLAIM-049].
+
+The PostgreSQL allowlist also covers what analysts write on real schemas (found by running the Pagila and Chinook sample databases through `--init`):
+- window functions (`row_number`, `rank`, `lag`, `lead`, …);
+- aggregates (`string_agg`, `array_agg`, `percentile_cont`, `stddev`, …);
+- number, text, date and array helpers (`ceil`, `concat`, `split_part`, `age`, `make_date`, `array_length`, …);
+- full-text search functions.
+
+The full list is in `src/security/policy.ts`. Personal-data and masked-column rules apply to their arguments, and aggregate-only roles still refuse window functions and value-collecting aggregates. Hashing (`md5`, `sha256`), row generators (`generate_series`, `unnest`) and regex functions stay out.
+
+**Operators denied by default on PostgreSQL:**
+- JSON arrows (`->`, `->>`, `#>`, `#>>`) and regex (`~`, `~*`, `!~`, `!~*`, `SIMILAR TO`) are always denied.
+- Containment (`@>`, `<@`) and full-text match (`@@`) are denied unless the deployment lists them in `adhoc_sql.allow_operators`. They can test what a JSON or text value contains, so only allow them when no such column holds personal data the role may not read. For example, Pagila's `text[]` `special_features` and its film-description `tsvector` are safe.
 
 ### 8.2 Sandbox controls (Layers 3 and 4)
 

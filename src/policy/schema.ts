@@ -366,6 +366,12 @@ export const EnginePolicySchema = z
       .default(["public"]),
     statement_timeout_ms: z.number().int().min(100).max(60000).default(5000),
     max_connections: z.number().int().min(1).max(100).default(10),
+    /**
+     * PostgreSQL: switch into each role's pg_role per query (default). false = one
+     * read-only login for every query, for teams that cannot create roles; role
+     * differences are then enforced by the gateway only.
+     */
+    role_switching: z.boolean().default(true),
     worker_pool_size: z.number().int().min(1).max(8).default(1),
     ssl: z
       .union([
@@ -421,6 +427,13 @@ export const AdhocSqlPolicySchema = z
     default_limit: z.number().int().min(1).max(1000).default(100),
     max_rows: z.number().int().min(1).max(5000).default(1000),
     max_offset: z.number().int().min(0).max(100000).default(10000),
+    /**
+     * PostgreSQL operators that are denied by default and may be allowed for this
+     * deployment: array/JSONB containment (@>, <@) and full-text match (@@). They can test
+     * what a JSON or text value contains, so only allow them when no such column holds
+     * personal data the role may not read. JSON arrows and regex operators stay denied.
+     */
+    allow_operators: z.array(z.enum(["@>", "<@", "@@"])).max(3).default([]),
   })
   .strict();
 
@@ -462,6 +475,7 @@ export const PolicyFileSchema = z
       allowed_schemas: ["public"],
       statement_timeout_ms: 5000,
       max_connections: 10,
+      role_switching: true,
       worker_pool_size: 1,
     }),
     tenant_isolation: TenantIsolationPolicySchema.default({
@@ -476,6 +490,7 @@ export const PolicyFileSchema = z
       default_limit: 100,
       max_rows: 1000,
       max_offset: 10000,
+      allow_operators: [],
     }),
     // Built-in roles (public_viewer, analyst, admin) always exist; any other key
     // declares a custom role.
@@ -641,7 +656,7 @@ export const PolicyFileSchema = z
         }
       }
     });
-    if (doc.engine.type === "postgres") {
+    if (doc.engine.type === "postgres" && doc.engine.role_switching) {
       for (const [name, role] of Object.entries(doc.roles)) {
         if (!(BUILTIN_ROLE_NAMES as readonly string[]).includes(name) && !role.pg_role) {
           ctx.addIssue({
