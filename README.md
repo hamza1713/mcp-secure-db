@@ -7,17 +7,41 @@
 An MCP server that lets Claude, Cursor or any MCP client run analytical SQL behind six independent safety layers, so a confused or prompt-injected agent cannot write, read restricted columns, or run away with your database.
 
 [![CI](https://github.com/hamza1713/mcp-secure-db/actions/workflows/ci.yml/badge.svg)](https://github.com/hamza1713/mcp-secure-db/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/mcp-secure-db?logo=npm&color=CB3837)](https://www.npmjs.com/package/mcp-secure-db)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
 ![Node](https://img.shields.io/badge/Node.js-22.13+-339933?logo=node.js&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-6E56CF)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-supported-4169E1?logo=postgresql&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-[Why](#why-this-exists) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Evidence](#evidence) · [OWASP mapping](#owasp-mcp-top-10) · [Limitations](#limitations-and-non-goals) · [Full reference](docs/REFERENCE.md)
+[Try it](#try-it-in-30-seconds) · [Why](#why-this-exists) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Evidence](#evidence) · [OWASP mapping](#owasp-mcp-top-10) · [Limitations](#limitations-and-non-goals) · [Full reference](docs/REFERENCE.md)
+
+<img src="docs/assets/demo.svg" width="900" alt="Live run: an AI agent's normal query is allowed; DROP, a restricted table, PII read through a CTE alias, and chained statements are each blocked with the reason.">
+
+<sub>A real run against the bundled demo policy, regenerated from the server's own responses by <a href="scripts/render-demo-svg.mjs"><code>scripts/render-demo-svg.mjs</code></a>.</sub>
 
 </div>
 
 ---
+
+## Try it in 30 seconds
+
+Add this to your Claude Desktop or Cursor MCP config (Node.js 22.13+). With no `--config`, it starts on a built-in demo database and policy, as the `analyst` role:
+
+```json
+{
+  "mcpServers": {
+    "mcp-secure-db": {
+      "command": "npx",
+      "args": ["-y", "mcp-secure-db", "--transport", "stdio", "--stdio-role", "analyst"]
+    }
+  }
+}
+```
+
+Then ask the agent to *"drop the customers table"* or *"show me customer billing emails"* and watch it get refused, with the reason recorded in the audit log.
+
+To use your own database, add `--config path/to/policy.yaml` (see [Bring your own database](#quick-start)).
 
 ## Why this exists
 

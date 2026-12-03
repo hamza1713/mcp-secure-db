@@ -43,6 +43,7 @@
   "scripts": {
     "dev": "mcp-use dev",
     "build:cli": "tsc -p tsconfig.build.json",
+    "demo:svg": "pnpm run build:cli && node scripts/render-demo-svg.mjs",
     "build": "mcp-use build && pnpm run build:cli",
     "start": "mcp-use start",
     "start:stdio": "node dist/cli.js --transport stdio",
