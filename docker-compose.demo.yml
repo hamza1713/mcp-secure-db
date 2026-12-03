@@ -90,7 +90,7 @@ services:
       - "node"
       - "dist/cli.js"
       - "--config"
-      - "/app/demo/stakeholder-demo.policy.yaml"
+      - "/app/demo/policy.yaml"
       - "--transport"
       - "http"
       - "--host"
@@ -101,8 +101,9 @@ services:
       NODE_ENV: production
       # Also read at module load (dist/index.js builds its default server from it), so set
       # it in addition to --config.
-      MCP_SECURE_DB_POLICY_PATH: /app/demo/stakeholder-demo.policy.yaml
-      DATABASE_URL: postgres://mcp_gateway:mcp_gateway_demo_pw@postgres:5432/mcp_demo
+      MCP_SECURE_DB_POLICY_PATH: /app/demo/policy.yaml
+      # pnpm demo:public --database-url/--policy points these at your own database.
+      DATABASE_URL: ${DEMO_DATABASE_URL:-postgres://mcp_gateway:mcp_gateway_demo_pw@postgres:5432/mcp_demo}
       # Sign-in through Keycloak (realm "demo"); roles and tenant come from the token.
       MCP_SECURE_DB_OAUTH_ISSUER: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo
       MCP_SECURE_DB_OAUTH_JWKS_URL: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo/protocol/openid-connect/certs
@@ -111,10 +112,11 @@ services:
       MCP_SECURE_DB_OAUTH_AUDIENCE: mcp-secure-db-api
       MCP_SECURE_DB_OAUTH_RESOURCE_URL: ${DEMO_GATEWAY_URL:-http://localhost:8000}/mcp
       MCP_SECURE_DB_OAUTH_ROLE_CLAIM: roles
-      MCP_SECURE_DB_OAUTH_ROLE_MAP: '{"db-analysts":"analyst","db-approvers":"approver","db-admins":"admin"}'
+      MCP_SECURE_DB_OAUTH_ROLE_MAP: ${DEMO_ROLE_MAP:-{"db-analysts":"analyst","db-approvers":"approver","db-admins":"admin"}}
       MCP_SECURE_DB_OAUTH_TENANT_CLAIM: tenant_id
       # Web approval page
-      MCP_SECURE_DB_APPROVAL_PAGE_URL: ${DEMO_GATEWAY_URL:-http://localhost:8000}/approvals
+      # Empty turns the approval page (and console) off, for policies without approval rules.
+      MCP_SECURE_DB_APPROVAL_PAGE_URL: ${DEMO_APPROVAL_PAGE_URL-http://localhost:8000/approvals}
       MCP_SECURE_DB_APPROVAL_CLIENT_ID: mcp-approvals
       MCP_SECURE_DB_APPROVAL_CLIENT_SECRET: ${DEMO_APPROVALS_SECRET:-demo-approvals-secret}
       MCP_SECURE_DB_APPROVAL_SESSION_KEY: ${DEMO_SESSION_KEY:-demo-approval-session-key-0123456789abcdef}
@@ -130,7 +132,7 @@ services:
       MCP_SECURE_DB_REQUEST_LOG: "true"
     volumes:
       - demo_audit:/app/data
-      - ./examples/policies/stakeholder-demo.policy.yaml:/app/demo/stakeholder-demo.policy.yaml:ro
+      - ${DEMO_POLICY_FILE:-./examples/policies/stakeholder-demo.policy.yaml}:/app/demo/policy.yaml:ro
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 3s

@@ -61,3 +61,20 @@ Then connect Claude, Gemini, Cursor or your own bot, as described in [CONNECTING
 |---|---|
 | Roles (default) | Each query runs as a read-only role with column grants: analysts cannot read personal-data columns even if the gateway were bypassed. Read-only transaction; row-level security if you have it. |
 | Single login | Read-only login and read-only transaction; row-level security if you have it. Role differences are enforced by the gateway only. |
+
+## Use it from ChatGPT or claude.ai
+
+The public demo mode can put the gateway in front of your database instead of the demo data:
+
+```powershell
+$env:DEMO_NGROK_DOMAIN = "<your-domain>.ngrok-free.dev"
+pnpm demo:public -- --database-url "postgres://mcp_gateway:<password>@<host>:5432/<db>" --policy mcp-secure-db.policy.yaml
+```
+
+- **Login check first:** it runs the same check as `--doctor`, and changes nothing if the login is unsafe.
+- **Local databases:** a database on your own machine is reached from Docker through `host.docker.internal`; the script rewrites `localhost` for you.
+- **Sign-in roles:** the demo sign-in users are mapped onto your policy's roles: `alice` and `carol` as analysts, `admin` as admin. `bob` becomes an approver if the policy defines one, and an analyst otherwise.
+- **Approvals:** the approval page and console need an `approvals:` section in the policy. Without one, they are switched off.
+- **Connecting:** add the connector in ChatGPT or claude.ai as described in [CONNECTING_CLIENTS.md](CONNECTING_CLIENTS.md). The connector URL stays the same; only the data behind it changes.
+- **Real data:** the endpoint is on the public internet, protected by sign-in with fresh random passwords and read-only access. Start with a copy or a non-sensitive database. For production, deploy the gateway inside your network with your own identity provider (`docs/OAUTH_IDP_SETUP.md`).
+

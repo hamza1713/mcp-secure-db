@@ -19,12 +19,83 @@
  *  6. Checks discovery and a full sign-in through the public URLs, then prints what to paste
  *     into each chat app. Credentials go to your terminal and the git-ignored .tools/ folder.
  *
- * Demo data only. Never point this at a real customer database.
+ * Your own database: add `-- --database-url <url> --policy <file>` (the policy from
+ * `mcp-secure-db --init`). The login is checked first and the stack is not touched if it is
+ * unsafe; a database on this machine is reached from Docker as host.docker.internal.
+ * Start with a copy or non-sensitive data: the endpoint is on the public internet.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import pg from "pg";
+import { loadPolicyFromFile } from "../src/policy/loader.js";
+import { checkPostgresLogin, formatLoginReport } from "../src/database/pg-login-check.js";
+
+/** `--name value` pairs after `pnpm demo:public --`. */
+function argValue(name: string): string | undefined {
+  const i = process.argv.indexOf(`--${name}`);
+  return i > 0 ? process.argv[i + 1] : undefined;
+}
+
+interface OwnDatabase {
+  /** As given, reachable from this machine (used for the safety check). */
+  hostUrl: string;
+  /** As the gateway container reaches it. */
+  containerUrl: string;
+  policyFile: string;
+  roleMap: Record<string, string>;
+  approvals: boolean;
+  label: string;
+}
+
+/** Checks your database login and policy before anything about the stack changes. */
+async function prepareOwnDatabase(url: string, policyArg: string): Promise<OwnDatabase> {
+  const policyFile = path.resolve(policyArg);
+  if (!fs.existsSync(policyFile)) throw new Error(`policy file not found: ${policyFile}`);
+  const policy = loadPolicyFromFile(policyFile);
+  if (policy.engine.type !== "postgres") throw new Error("the policy must use the postgres engine");
+
+  const client = new pg.Client({ connectionString: url });
+  await client.connect().catch((e: Error) => {
+    throw new Error(`could not connect to your database: ${e.message}`);
+  });
+  try {
+    await client.query("BEGIN READ ONLY");
+    const targetRoles = policy.engine.roleSwitching
+      ? [...new Set(Object.values(policy.roles).filter((r) => r.tables.length || r.views.length).map((r) => r.pgRole).filter(Boolean))]
+      : [];
+    const report = await checkPostgresLogin(client, {
+      schemas: policy.engine.allowedSchemas,
+      mode: policy.engine.roleSwitching ? "roles" : "single_login",
+      targetRoles,
+    });
+    console.log(formatLoginReport(report).replace(/^/gm, "  "));
+    if (!report.ok) throw new Error("your database login is not safe for the gateway (see the FAIL lines above); nothing was changed");
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+    await client.end().catch(() => {});
+  }
+
+  // The gateway runs in Docker: "localhost" there is the container itself.
+  const u = new URL(url);
+  if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname)) u.hostname = "host.docker.internal";
+
+  // Map the demo sign-in roles only onto roles this policy defines.
+  const roleMap: Record<string, string> = {};
+  if (policy.roles.analyst) roleMap["db-analysts"] = "analyst";
+  if (policy.roles.admin) roleMap["db-admins"] = "admin";
+  roleMap["db-approvers"] = policy.roles.approver ? "approver" : "analyst";
+
+  return {
+    hostUrl: url,
+    containerUrl: u.toString(),
+    policyFile,
+    roleMap,
+    approvals: policy.approvals.enabled,
+    label: `${u.pathname.replace(/^\//, "")} (policy ${path.basename(policyFile)})`,
+  };
+}
 
 const COMPOSE = ["compose", "-f", "docker-compose.demo.yml"];
 let LOCAL_KC = "http://localhost:8080";
@@ -368,10 +439,26 @@ async function verifyPublicSignIn(kcUrl: string, gatewayUrl: string, claudeSecre
   const text = await mcp.text();
   const m = /"role\\": \\"(\w+)\\"[\s\S]*?"tenantId\\": \\"(\w+)\\"/.exec(text);
   if (mcp.status !== 200 || !m) throw new Error(`gateway whoami over the public URL failed: HTTP ${mcp.status} ${text.slice(0, 200)}`);
-  return `alice signed in through ${new URL(kcUrl).host} with the Claude client; gateway says role=${m[1]}, tenant=${m[2]}`;
+  const listed = await step("gateway list_tables", `${gatewayUrl}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${tok.access_token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_tables", arguments: {} } }),
+  });
+  const ltext = await listed.text();
+  const names = [...ltext.matchAll(/\\"name\\": \\"([A-Za-z0-9_]+)\\"/g)].map((x) => x[1]);
+  const shown = [...new Set(names)].slice(0, 6);
+  return `alice signed in through ${new URL(kcUrl).host} with the Claude client; gateway says role=${m[1]}, tenant=${m[2]}; tables visible to her: ${shown.length ? shown.join(", ") : "(none)"}${names.length > 6 ? ", ..." : ""}`;
 }
 
 async function main(): Promise<number> {
+  const dbUrlArg = argValue("database-url");
+  const policyArg = argValue("policy");
+  if (Boolean(dbUrlArg) !== Boolean(policyArg)) throw new Error("--database-url and --policy go together");
+  let own: OwnDatabase | undefined;
+  if (dbUrlArg && policyArg) {
+    console.log("Checking your database login before changing anything...");
+    own = await prepareOwnDatabase(dbUrlArg, policyArg);
+  }
   let gatewayUrl: string;
   let kcUrl: string;
   let kcRelativePath = "/";
@@ -398,12 +485,16 @@ async function main(): Promise<number> {
     ...Object.fromEntries(DEMO_USERS.map((u) => [`pw_${u}`, secret(9)])),
   };
   console.log("Restarting Keycloak and the gateway on the public URLs (Keycloak takes about a minute)...");
-  const up = spawnSync("docker", [...COMPOSE, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "420", "keycloak", "gateway"], {
+  const up = spawnSync("docker", [...COMPOSE, "up", "-d", "--build", "--force-recreate", "--wait", "--wait-timeout", "420", "keycloak", "gateway"], {
     stdio: "inherit",
     env: {
       ...process.env,
       DEMO_KC_URL: kcUrl,
       DEMO_GATEWAY_URL: gatewayUrl,
+      DEMO_APPROVAL_PAGE_URL: !own || own.approvals ? `${gatewayUrl}/approvals` : "",
+      ...(own
+        ? { DEMO_DATABASE_URL: own.containerUrl, DEMO_POLICY_FILE: own.policyFile, DEMO_ROLE_MAP: JSON.stringify(own.roleMap) }
+        : {}),
       DEMO_KC_PROXY_HEADERS: "xforwarded",
       DEMO_KC_RELATIVE_PATH: kcRelativePath,
       DEMO_KC_ADMIN_PASSWORD: s.kcAdmin,
@@ -426,8 +517,9 @@ async function main(): Promise<number> {
   const state = {
     startedAt: new Date().toISOString(),
     connectorUrl: `${gatewayUrl}/mcp`,
-    approvalPage: `${gatewayUrl}/approvals`,
-    adminConsole: `${gatewayUrl}/admin`,
+    database: own ? own.label : "demo (mcp_demo)",
+    approvalPage: !own || own.approvals ? `${gatewayUrl}/approvals` : null,
+    adminConsole: !own || own.approvals ? `${gatewayUrl}/admin` : null,
     keycloak: kcUrl,
     claude: { clientId: "claude-connector", clientSecret: claudeSecret },
     users: Object.fromEntries(DEMO_USERS.map((u) => [u, s[`pw_${u}`]])),
@@ -439,9 +531,10 @@ async function main(): Promise<number> {
   console.log(`
 Public demo is live. ${verified}.
 
+  Database            ${state.database}
   MCP connector URL   ${state.connectorUrl}
-  Approval page       ${state.approvalPage}
-  Admin console       ${state.adminConsole}
+  Approval page       ${state.approvalPage ?? "off (the policy has no approval rules; add an approvals: section to use it)"}
+  Admin console       ${state.adminConsole ?? "off (it shares the approval page's sign-in)"}
 
 claude.ai  (Settings > Connectors > Add custom connector)
   URL:            ${state.connectorUrl}
