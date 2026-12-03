@@ -59,6 +59,7 @@
     "demo:up": "tsx scripts/demo.ts up",
     "demo:down": "tsx scripts/demo.ts down",
     "demo:token": "tsx scripts/demo.ts token",
+    "demo:public": "tsx scripts/demo-public.ts",
     "demo:connect": "tsx scripts/demo.ts connect",
     "demo:smoke": "tsx scripts/demo-smoke.ts",
     "demo:clients": "tsx scripts/demo-mcp-clients.ts",

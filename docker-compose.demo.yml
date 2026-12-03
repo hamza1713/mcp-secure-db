@@ -45,9 +45,15 @@ services:
     command: ["start-dev", "--import-realm"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: kcadmin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: kcadmin-demo-password
-      KC_HOSTNAME: http://localhost:8080
+      # pnpm demo:public overrides these with a random password and the tunnel's public URL.
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${DEMO_KC_ADMIN_PASSWORD:-kcadmin-demo-password}
+      KC_HOSTNAME: ${DEMO_KC_URL:-http://localhost:8080}
+      # Trust X-Forwarded-* (the tunnel terminates HTTPS). Harmless locally: ports bind to 127.0.0.1.
+      KC_PROXY_HEADERS: ${DEMO_KC_PROXY_HEADERS:-xforwarded}
       KC_HEALTH_ENABLED: "true"
+      # ngrok's free plan has one domain: public mode serves Keycloak under /auth on it.
+      KC_HTTP_RELATIVE_PATH: ${DEMO_KC_RELATIVE_PATH:-/}
+      KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
     volumes:
       - ./docker/demo/keycloak:/opt/keycloak/data/import:ro
     ports:
@@ -98,20 +104,20 @@ services:
       MCP_SECURE_DB_POLICY_PATH: /app/demo/stakeholder-demo.policy.yaml
       DATABASE_URL: postgres://mcp_gateway:mcp_gateway_demo_pw@postgres:5432/mcp_demo
       # Sign-in through Keycloak (realm "demo"); roles and tenant come from the token.
-      MCP_SECURE_DB_OAUTH_ISSUER: http://localhost:8080/realms/demo
-      MCP_SECURE_DB_OAUTH_JWKS_URL: http://localhost:8080/realms/demo/protocol/openid-connect/certs
-      MCP_SECURE_DB_OAUTH_AUTHORIZATION_ENDPOINT: http://localhost:8080/realms/demo/protocol/openid-connect/auth
-      MCP_SECURE_DB_OAUTH_TOKEN_ENDPOINT: http://localhost:8080/realms/demo/protocol/openid-connect/token
+      MCP_SECURE_DB_OAUTH_ISSUER: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo
+      MCP_SECURE_DB_OAUTH_JWKS_URL: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo/protocol/openid-connect/certs
+      MCP_SECURE_DB_OAUTH_AUTHORIZATION_ENDPOINT: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo/protocol/openid-connect/auth
+      MCP_SECURE_DB_OAUTH_TOKEN_ENDPOINT: ${DEMO_KC_URL:-http://localhost:8080}/realms/demo/protocol/openid-connect/token
       MCP_SECURE_DB_OAUTH_AUDIENCE: mcp-secure-db-api
-      MCP_SECURE_DB_OAUTH_RESOURCE_URL: http://localhost:8000/mcp
+      MCP_SECURE_DB_OAUTH_RESOURCE_URL: ${DEMO_GATEWAY_URL:-http://localhost:8000}/mcp
       MCP_SECURE_DB_OAUTH_ROLE_CLAIM: roles
       MCP_SECURE_DB_OAUTH_ROLE_MAP: '{"db-analysts":"analyst","db-approvers":"approver","db-admins":"admin"}'
       MCP_SECURE_DB_OAUTH_TENANT_CLAIM: tenant_id
       # Web approval page
-      MCP_SECURE_DB_APPROVAL_PAGE_URL: http://localhost:8000/approvals
+      MCP_SECURE_DB_APPROVAL_PAGE_URL: ${DEMO_GATEWAY_URL:-http://localhost:8000}/approvals
       MCP_SECURE_DB_APPROVAL_CLIENT_ID: mcp-approvals
-      MCP_SECURE_DB_APPROVAL_CLIENT_SECRET: demo-approvals-secret
-      MCP_SECURE_DB_APPROVAL_SESSION_KEY: demo-approval-session-key-0123456789abcdef
+      MCP_SECURE_DB_APPROVAL_CLIENT_SECRET: ${DEMO_APPROVALS_SECRET:-demo-approvals-secret}
+      MCP_SECURE_DB_APPROVAL_SESSION_KEY: ${DEMO_SESSION_KEY:-demo-approval-session-key-0123456789abcdef}
       # Masking, budgets, audit, metrics
       MCP_SECURE_DB_TOKENIZE_KEY: demo-tokenize-key-0123456789abcdef0123
       MCP_SECURE_DB_RATE_LIMIT_STORE: redis
