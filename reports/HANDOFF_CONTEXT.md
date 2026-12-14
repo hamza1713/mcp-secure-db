@@ -1,5 +1,7 @@
 # HANDOFF_CONTEXT: mcp-secure-db
 
+> **Historical snapshot.** This document describes a previous revision. Its measurements, release status, estimates and roadmap are historical. For this branch use [the evidence ledger](../docs/CLAIMS.md), the current README and fresh test results.
+
 For an AI coding agent new to this repo. Verified against the code on 1 December 2026 (v1.0.0). Code wins over docs; if they disagree, fix the doc. Longer human-oriented handoff: `docs/PROJECT_HANDOFF.md`.
 
 ## 1. Project Purpose
@@ -9,7 +11,7 @@ For an AI coding agent new to this repo. Verified against the code on 1 December
 ## 2. Tech Stack & Versions
 
 - TypeScript 5.9.3 (strict, `module: NodeNext`, ESM `"type": "module"`).
-- Node ≥ 22.13 (`engines`); **use Node 24** (CI, Docker) for `node:sqlite` authorizer/defensive mode. Verified locally with Node v24.12.0.
+- Use Node 24.12.0 or later and pnpm 10 as in CI.
 - pnpm (CI uses v10; lockfile `pnpm-lock.yaml`; `pnpm-workspace.yaml` overrides `cross-spawn` to 7.1.2 for GHSA-ghv9-86vm-4v8m).
 - Runtime deps (all exact pins): `mcp-use` 2.12.2, `node-sql-parser` 5.4.0, `libpg-query` 18.2.4 (WASM), `pg` 8.23.1, `zod` 4.6.7, `yaml` 2.9.1, `dotenv` 18.0.9, `@redis/client` 6.3.1, OpenTelemetry (`@opentelemetry/api` 1.9.1, sdk-trace-base 2.12.1, exporters 0.223.2).
 - Dev: `vitest` 5.0.5, `tsx` 4.23.15, `@types/node` 22.20.5, `@google/genai` 2.32.0 and `@anthropic-ai/sdk` 1.14.0 (eval/tester scripts only).
@@ -114,7 +116,7 @@ dist/, .mcp-use/, data/  Build outputs and runtime audit log (gitignored)
 **Works (tested):** everything in §4; v1.0.0 released (npm `latest` = 1.0.0); CI green on `main` after PR #9.
 
 **Half-done / limited:**
-- Approvals: only "retry with `approval_id`" flow (`src/security/approvals.ts`, `src/index.ts` ~783, ~835). No MCP in-chat prompt (MRTR), no web approval page.
+- The optional OAuth approval page and retry with `approval_id` are implemented. An MCP in-chat prompt remains future work [E:CLAIM-096].
 - PII masking and group size on PostgreSQL: validator-level tests only (`tests/phase2-m3-pii-masking.test.ts`, `tests/phase2-m4-group-size.test.ts`); no live PG integration test.
 - Tokenized columns cannot be joined on. Group size does not stop differencing or MIN/MAX on one member.
 - Injection scanner heuristic: 8/12 attacks detected, 1/3 harmless flagged (`bench/injection-eval/2026-12-01-results.json`). Claude eval never run (no `ANTHROPIC_API_KEY`); harness uses model `claude-opus-5-5` (`scripts/eval-injection/run.ts:36`).
@@ -135,7 +137,7 @@ dist/, .mcp-use/, data/  Build outputs and runtime audit log (gitignored)
 ## 8. Known Issues & Gotchas
 
 - Two "phase" numberings: old remediation phases (`tests/phase1-hardening`, `phase2-libpg-query`, `phase3-*`) vs. roadmap phases (`phase1-mK-*`, `phase2-mK-*`). "Phase 2" today = roadmap Phase 2.
-- The approval gate must call `ensureEngineReady()` before validation (`src/index.ts` ~675/702), or the first query after startup fails validation.
+- The approval gate must call `ensureEngineReady()` before validation (`src/server.ts` ~675/702), or the first query after startup fails validation.
 - Startup template validation ignores aggregate-only refusals (prefix `Aggregate-only access to`); enforced per call instead. Intentional.
 - SQLite resolves SELECT aliases in WHERE, so masked-column alias checks cover WHERE.
 - `libpg-query` has no deparser: rewrites insert by token offsets (`scanSync`) and verify by re-parse. Do not "simplify" to string replace.
@@ -178,7 +180,7 @@ Full rationale: `docs/DECISIONS.md` (D1–D12).
 5. **npm trusted publishing.** AC: `release.yml` publishes without `NPM_TOKEN`; secret deleted by owner; `0.0.0-stage` deprecated.
 6. **Fix CI on release-please PRs.** AC: release PRs show a passing CI check (e.g. PAT/GitHub App token or `workflow_dispatch`), owner-approved approach.
 7. **P3-M0 engine interface.** Generalise `QueryEngine`; move shared post-processing out of `engine.ts`/`postgres-adapter.ts`. AC: no behaviour change, full unit + integration suites green.
-8. **Split `src/index.ts`** into per-tool modules. AC: identical tool list/behaviour; tests green; no file > ~800 lines.
+8. **Split `src/server.ts`** into per-tool modules. AC: identical tool list/behaviour; tests green; no file > ~800 lines.
 9. **Approval UX** (web approval page or MCP elicitation). AC: approver can approve without hand-crafting a tool call; audited statuses unchanged.
 
 ## 11. Do Not Touch / Be Careful With

@@ -1,14 +1,14 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
 import { seedCompanyDatabase } from "../scripts/seed-company-db.js";
 import { SecureDatabaseEngine, QueryTimeoutError } from "../src/database/engine.js";
 import { COMPANY_TABLE_METADATA } from "../src/database/seed.js";
 import { SQLValidator } from "../src/security/validator.js";
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const testCompanyDbPath = path.join(rootDir, "real_world_company_test.db");
+const testDir = fs.mkdtempSync(path.join(tmpdir(), "mcp-company-"));
+const testCompanyDbPath = path.join(testDir, "real_world_company_test.db");
 
 describe("Company Database and Real-World LLM Testing Suite", () => {
   let engine: SecureDatabaseEngine;
@@ -33,14 +33,7 @@ describe("Company Database and Real-World LLM Testing Suite", () => {
   afterAll(async () => {
     delete process.env.MCP_SECURE_DB_SQLITE_PATH;
     await engine.close();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    if (fs.existsSync(testCompanyDbPath)) {
-      try {
-        fs.unlinkSync(testCompanyDbPath);
-      } catch {
-        // cleanup
-      }
-    }
+    fs.rmSync(testDir, { recursive: true, force: true, maxRetries: 3 });
   });
 
   describe("Database Seeding & Schema Integrity", () => {

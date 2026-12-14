@@ -105,6 +105,36 @@ function transformValue(
 }
 
 /**
+ * Resolves each transformed output to its exact column name in `columns`.
+ * When `position` (1-based) is provided, it indexes `columns` directly so
+ * duplicate-column disambiguation (`col_2`) never masks the wrong column.
+ */
+export function resolveTransformedColumns(
+  columns: readonly string[],
+  outputs: readonly TransformedOutput[]
+): string[] {
+  const resolved: string[] = [];
+  for (const out of outputs) {
+    if (out.position !== undefined) {
+      if (!Number.isInteger(out.position) || out.position < 1 || out.position > columns.length) {
+        throw new Error(
+          `PiiTransformError: masked column '${out.output}' position ${out.position} is out of range; the query was refused.`
+        );
+      }
+      resolved.push(columns[out.position - 1]);
+    } else {
+      if (!columns.includes(out.output)) {
+        throw new Error(
+          `PiiTransformError: masked column '${out.output}' is missing from the result; the query was refused.`
+        );
+      }
+      resolved.push(out.output);
+    }
+  }
+  return resolved;
+}
+
+/**
  * Rewrites the transformed output columns in place. Fails closed if a
  * declared output column is missing from the result.
  */
@@ -113,18 +143,13 @@ export function applyPiiTransforms(
   rows: Record<string, unknown>[],
   outputs: readonly TransformedOutput[],
   opts: ApplyTransformsOptions = {}
-): void {
-  if (outputs.length === 0) return;
-  for (const out of outputs) {
-    if (!columns.includes(out.output)) {
-      throw new Error(
-        `PiiTransformError: masked column '${out.output}' is missing from the result; the query was refused.`
-      );
-    }
-  }
+): string[] {
+  if (outputs.length === 0) return [];
+  const targetCols = resolveTransformedColumns(columns, outputs);
   for (const row of rows) {
-    for (const out of outputs) {
-      row[out.output] = transformValue(row[out.output], out, opts);
+    for (let i = 0; i < outputs.length; i++) {
+      const colName = targetCols[i];
+      row[colName] = transformValue(row[colName], outputs[i], opts);
     }
   }
   if (opts.shuffle) {
@@ -133,4 +158,5 @@ export function applyPiiTransforms(
       [rows[i], rows[j]] = [rows[j], rows[i]];
     }
   }
+  return targetCols;
 }

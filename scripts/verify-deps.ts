@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { parse } from "yaml";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,34 +41,33 @@ export function verifyDependencies(rootDir: string): DepVerifyResult {
     }
   }
 
-  const lockContent = fs.readFileSync(lockPath, "utf8");
   const expectedMcpUse = pkgJson.dependencies?.["mcp-use"];
-  if (!expectedMcpUse) {
-    errors.push("package.json is missing required dependency 'mcp-use'.");
-  } else {
-    const specifierBlockMatch = lockContent.match(
-      new RegExp(`mcp-use:\\s*\\r?\\n\\s+specifier:\\s*([^\\r\\n]+)\\r?\\n\\s+version:\\s*([^\\r\\n(]+)`, "m")
-    );
-    if (!specifierBlockMatch) {
-      errors.push("Could not locate 'mcp-use' importer entry in pnpm-lock.yaml.");
-    } else {
-      const lockSpecifier = specifierBlockMatch[1].trim().replace(/^['"]|['"]$/g, "");
-      const lockVersion = specifierBlockMatch[2].trim().replace(/^['"]|['"]$/g, "");
-      if (lockSpecifier !== expectedMcpUse) {
-        errors.push(
-          `pnpm-lock.yaml specifier '${lockSpecifier}' for mcp-use does not match package.json '${expectedMcpUse}'.`
-        );
-      }
-      if (lockVersion !== expectedMcpUse) {
-        errors.push(
-          `pnpm-lock.yaml resolved version '${lockVersion}' for mcp-use does not match pinned '${expectedMcpUse}'.`
-        );
-      }
-    }
+  if (!expectedMcpUse) errors.push("package.json is missing required dependency 'mcp-use'.");
 
-    if (!/integrity:\s*sha512-/i.test(lockContent)) {
-      errors.push("pnpm-lock.yaml does not contain sha512 package integrity hashes.");
+  // pnpm lockfile v9 records peer resolutions in parentheses after the version.
+  // pnpm install --frozen-lockfile verifies the bytes against these integrity fields.
+  try {
+    const lock = parse(fs.readFileSync(lockPath, "utf8"));
+    const root = lock?.importers?.["."];
+    for (const section of ["dependencies", "devDependencies"] as const) {
+      for (const [name, pin] of Object.entries(pkgJson[section] ?? {})) {
+        const entry = root?.[section]?.[name];
+        if (entry?.specifier !== pin || entry?.version?.split("(")[0] !== pin) {
+          errors.push(`Lockfile importer mismatch for ${name}@${pin}.`);
+        }
+        if (!lock?.packages?.[`${name}@${pin}`]) {
+          errors.push(`Missing lockfile package ${name}@${pin}.`);
+        }
+      }
     }
+    for (const [name, pkg] of Object.entries(lock?.packages ?? {})) {
+      const integrity = (pkg as { resolution?: { integrity?: string } })?.resolution?.integrity;
+      if (!integrity || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
+        errors.push(`Missing or invalid SHA-512 integrity field for ${name}.`);
+      }
+    }
+  } catch {
+    errors.push("Could not parse pnpm-lock.yaml.");
   }
 
   return {
@@ -92,6 +92,6 @@ if (isDirectRun) {
     process.exit(1);
   }
   console.log(
-    `[verify-deps] PASSED (all dependencies pinned; mcp-use@${result.mcpUseVersion} verified with lockfile sha512 integrity).`
+    `[verify-deps] PASSED (direct pins match lockfile importers and SHA-512 fields are present).`
   );
 }

@@ -36,6 +36,12 @@ policy:
 #   MCP_SECURE_DB_METRICS_TOKEN     bearer token for /metrics
 #   MCP_SECURE_DB_REDIS_URL         Redis URL (when rateLimit.store=redis)
 #   MCP_SECURE_DB_REDIS_KEY_SECRET  HMAC secret for Redis key names
+#   MCP_SECURE_DB_AUDIT_DATABASE_URL    Separate PostgreSQL audit writer
+#   MCP_SECURE_DB_AUDIT_WEBHOOK_URL     Webhook URL for centralized audit sink
+#   MCP_SECURE_DB_AUDIT_WEBHOOK_SECRET  HMAC secret for X-MCP-Audit-Signature
+#   MCP_SECURE_DB_ALERT_WEBHOOK_URL     Webhook URL for break-glass & approval alerts
+#   MCP_SECURE_DB_ALERT_WEBHOOK_SECRET  HMAC secret for X-MCP-Alert-Signature
+#   MCP_SECURE_DB_APPROVAL_SECRET       HMAC secret for signed /approvals magic links
 secrets:
   existingSecret: ""
   values: {}
@@ -75,9 +81,16 @@ extraEnvFrom: []
 # --- Audit log ------------------------------------------------------------
 audit:
   path: /app/data/audit.jsonl
+  # Keep local JSONL writes enabled; set false in stateless multi-replica pods
+  # shipping to a centralized postgres/webhook audit sink.
+  localEnabled: true
+  sink:
+    # Descriptive only. Configure actual destinations under audit.sinks in the
+    # mounted policy. This value neither enables delivery nor changes PVC access.
+    type: local
   persistence:
     # Without persistence the audit file lives in an emptyDir and is lost when
-    # the pod is deleted: ship it elsewhere (OpenTelemetry export) or enable a PVC.
+    # the pod is deleted: ship it elsewhere (centralized sink / OpenTelemetry) or enable a PVC.
     # A ReadWriteOnce claim only suits a single replica.
     enabled: false
     existingClaim: ""

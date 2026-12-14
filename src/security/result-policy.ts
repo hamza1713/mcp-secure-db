@@ -43,6 +43,15 @@ export interface ResultPolicyInput {
   rows: Record<string, unknown>[];
   extraSensitiveSubstrings?: string[];
   /**
+   * Policy-declared PII column names (merged with built-in defaults when
+   * omitted). Checked against unmasked output column names.
+   */
+  piiColumns?: ReadonlySet<string>;
+  /**
+   * Policy-declared PII auto-tag regexes checked against unmasked output column names.
+   */
+  piiAutoTagPatterns?: readonly RegExp[];
+  /**
    * Output columns the gateway has already masked or tokenized (pii.transforms).
    * Their names and values are exempt from the checks below; every other column
    * is still checked.
@@ -54,6 +63,8 @@ export function enforceResultPolicy(input: ResultPolicyInput): void {
   const { role, columns, rows, extraSensitiveSubstrings = [] } = input;
   const transformed = new Set(input.transformedColumns ?? []);
   const allowPii = input.allowPii ?? roleHasPiiAccess(role);
+  const effectivePiiColumns = input.piiColumns ?? PII_COLUMNS;
+  const autoTagPatterns = input.piiAutoTagPatterns ?? [];
 
   if (role === "unauthenticated") {
     throw new SecurityResultPolicyViolation(
@@ -70,7 +81,10 @@ export function enforceResultPolicy(input: ResultPolicyInput): void {
   for (const col of columns) {
     if (transformed.has(col)) continue;
     const normalizedCol = col.trim().toLowerCase();
-    if (PII_COLUMNS.has(normalizedCol)) {
+    if (
+      effectivePiiColumns.has(normalizedCol) ||
+      autoTagPatterns.some((re) => re.test(normalizedCol))
+    ) {
       throw new SecurityResultPolicyViolation(
         `ResultPolicyViolation: output column '${col}' is restricted PII for role '${role}'.`
       );

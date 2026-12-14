@@ -30,6 +30,8 @@ export interface ExecutionContextOptions {
   orderedOutput?: boolean;
   /** Hidden per-group entity count to enforce (aggregate-only access). */
   groupSizeColumn?: string;
+  /** Non-aggregate GROUP BY output column names (lowercase). */
+  groupByColumns?: string[];
   /** Agent fields copied into this call's audit entries (never used for decisions). */
   auditIdentity?: {
     agentId?: string;

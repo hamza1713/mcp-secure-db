@@ -21,10 +21,10 @@ Tracks every claim added, softened, removed, or newly supported across remediati
 - `CLAIM-037` (`SUPPORTED`): Added `scripts/claims-lint.ts`, unit tests in `tests/claims-lint.test.ts`, `pnpm test` enforcement, and `.github/workflows/ci.yml`.
 
 ### Softened or Corrected (Before -> After)
-- `src/index.ts` (`FINDING-005` / `CLAIM-023`):
+- `src/server.ts` (`FINDING-005` / `CLAIM-023`):
   - Before: `"0 Tokens (Deterministic AST C++ Evaluation)"`
   - After: `"0 Tokens (Local JavaScript AST Validation)"`
-- `src/index.ts` and `README.md` (`CLAIM-024`):
+- `src/server.ts` and `README.md` (`CLAIM-024`):
   - Before: `"In-Memory Kernel Sandbox ... hardware watchdog timeouts"`
   - After: `"In-Process WebAssembly SQLite Engine (sql.js) ... no filesystem or network handles"`
 - `README.md` (`CLAIM-027`):
@@ -61,7 +61,7 @@ Tracks every claim added, softened, removed, or newly supported across remediati
 ## Phase 3 — Evidence (Differential Testing, Fuzzing, Bypass Corpus, Benchmark, Red-Team)
 
 ### Newly Supported Claims (`docs/CLAIMS.md`)
-- `CLAIM-022` (`SUPPORTED`) [E:CLAIM-022]: Measured validator latency via reproducible benchmark suite in `bench/validator.bench.ts` (1,000 warmup iterations + 10,000 timed iterations per query on Node v24.12.0 x64); measured p50 of 0.334 ms (p95 1.102 ms, p99 3.344 ms) on simple projections and p50 of 0.395 ms (p95 1.030 ms, p99 1.904 ms) on joins (`bench/results.json`).
+  - The archived timings in `bench/results.json` supersede the original figures [E:CLAIM-022].
 - `CLAIM-039` (`SUPPORTED`) [E:CLAIM-039]: Public bypass corpus at `tests/bypass-corpus/` with 32 structured attack vectors verified in `tests/bypass-corpus.test.ts`.
 - `CLAIM-040` (`SUPPORTED`) [E:CLAIM-040]: Differential test harness in `tests/differential.test.ts` executing 93 queries across `SQLValidator` and real SQLite (`node:sqlite` with authorizer), proving zero security divergences.
 - `CLAIM-041` (`SUPPORTED`) [E:CLAIM-041]: Seeded deterministic PRNG grammar and mutation fuzzer in `tests/fuzz.test.ts` executing 300 queries, asserting that every validator-allowed query executes safely in real SQLite.
@@ -89,3 +89,13 @@ Tracks every claim added, softened, removed, or newly supported across remediati
 - `FINDING-017`: Restricted `search_path` (`SET LOCAL search_path = public, pg_temp`) to prevent schema spoofing.
 - `FINDING-018`: Added PostgreSQL dialect parsing support to `node-sql-parser` AST validator.
 - `FINDING-019`: Implemented database-level PostgreSQL role authorization with column-level grants.
+
+## Phase Zero — Production-Hardening & Multi-Replica Readiness
+
+### Newly Supported Claims (`docs/CLAIMS.md`)
+- Optional audit sinks buffer events in memory for a separately configured PostgreSQL writer or an HTTP webhook with optional HMAC. Fail-closed checks inspect sink health before execution. Delivery can fail. Retain independent persistent storage. [E:CLAIM-101]
+- When enabled, pending human approvals can trigger a webhook with optional HMAC. The OAuth page takes precedence. The non-OAuth console requires explicit policy opt-in. A review link does not authenticate a decision. [E:CLAIM-102]
+- The CLI generates a draft PostgreSQL role and grant script using the demo catalog. Unknown objects can receive table-wide grants. Review object identity, owner privileges, RLS and existing grants before applying. Transform roles with known metadata can use masked views. [E:CLAIM-097]
+- Aggregate-only policies restrict extreme aggregates and selected filter columns, support small-group suppression and optional rounding or noise on JavaScript numbers, and can limit queries per principal and table. Numeric strings are not perturbed. This is not formal differential privacy. [E:CLAIM-098]
+- Validation and catalog resolution support schema-qualified table names and check ambiguity. Masked view generation does not retain source schema names. Review name collisions separately. [E:CLAIM-099]
+- The deprecated `token` tool parameter is automatically omitted from MCP `tools/list` input schemas and ignored at runtime when OAuth is active or `NODE_ENV=production` unless `MCP_SECURE_DB_ALLOW_ARG_TOKEN=true` [E:CLAIM-100]

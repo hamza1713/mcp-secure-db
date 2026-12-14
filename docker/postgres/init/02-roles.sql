@@ -38,8 +38,30 @@ GRANT SELECT ON api_usage TO mcp_analyst;
 -- Role 3: mcp_admin (full read access across all analytical tables; zero write permissions)
 GRANT SELECT ON customers, api_usage, security_incidents, api_keys TO mcp_admin;
 
--- Role 4: mcp_gateway (connection pool identity; NOINHERIT means 0 direct privileges)
-GRANT mcp_viewer, mcp_analyst, mcp_admin TO mcp_gateway;
+-- Role 4: mcp_analyst_masked (DB-enforced masked view access; zero raw PII SELECT)
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mcp_analyst_masked') THEN
+    CREATE ROLE mcp_analyst_masked NOLOGIN;
+  END IF;
+END $$;
+CREATE SCHEMA IF NOT EXISTS mcp_masked_mcp_analyst_masked;
+GRANT USAGE ON SCHEMA public, mcp_masked_mcp_analyst_masked TO mcp_analyst_masked;
+CREATE OR REPLACE VIEW mcp_masked_mcp_analyst_masked.customers AS
+  SELECT
+    id,
+    name,
+    CASE WHEN billing_email IS NULL THEN NULL ELSE regexp_replace(billing_email::text, '(^.).*(@.*$)', '\1***\2') END AS billing_email,
+    CASE WHEN stripe_customer_id IS NULL THEN NULL ELSE '***' || right(stripe_customer_id::text, 4) END AS stripe_customer_id,
+    plan,
+    created_at
+  FROM public.customers;
+REVOKE ALL ON public.customers FROM mcp_analyst_masked;
+GRANT SELECT ON mcp_masked_mcp_analyst_masked.customers TO mcp_analyst_masked;
+GRANT SELECT ON public.api_usage TO mcp_analyst_masked;
+
+-- Role 5: mcp_gateway (connection pool identity; NOINHERIT means 0 direct privileges)
+GRANT mcp_viewer, mcp_analyst, mcp_admin, mcp_analyst_masked TO mcp_gateway;
 ALTER ROLE mcp_gateway SET default_transaction_read_only = on;
 ALTER ROLE mcp_gateway SET statement_timeout = '3000ms';
 ALTER ROLE mcp_gateway SET idle_in_transaction_session_timeout = '5000ms';

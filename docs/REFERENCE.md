@@ -7,7 +7,7 @@
 Default-deny RBAC · Local AST validation · Worker-isolated SQLite · Pooled read-only PostgreSQL · PII result scanning · Redacted audit trail
 
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9.3-3178C6?logo=typescript&logoColor=white)
-![Node](https://img.shields.io/badge/Node.js-22.13+-339933?logo=node.js&logoColor=white)
+![Node](https://img.shields.io/badge/Node.js-24.12+-339933?logo=node.js&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-mcp--use_SDK-6E56CF)
 ![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
@@ -59,7 +59,7 @@ Default-deny RBAC · Local AST validation · Worker-isolated SQLite · Pooled re
 | **Validation** | Local, zero-LLM-token SQL validation (`node-sql-parser` for SQLite; official PostgreSQL 18 `libpg-query` WASM parser/lexer for PostgreSQL) [E:CLAIM-003] [E:CLAIM-057] |
 | **Isolation** | Configurable read-only SQLite worker pool (`1`–`8` workers) with per-worker hard deadline termination and clean respawn [E:CLAIM-025] [E:CLAIM-063] |
 | **Multi-tenancy** | Verified `tenantId` propagated via PostgreSQL transaction-local `set_config('app.tenant_id', $1, true)` RLS GUCs and unspoofable server-injected `:ctx.tenant_id` template bindings [E:CLAIM-062] |
-| **Data protection** | Column-level PII controls enforced at three independent points [E:CLAIM-020] |
+| **Data protection** | Column restrictions and output checks vary by engine [E:CLAIM-020] |
 | **Accountability** | In-memory ring buffer plus tamper-evident SHA-256 / HMAC-SHA256 hash-chained JSONL audit log verifiable via `--verify-audit` [E:CLAIM-045] [E:CLAIM-060] |
 | **Observability** | Zero-dependency authenticated Prometheus `GET /metrics` endpoint and structured NDJSON `stderr` logging correlated by `requestId` [E:CLAIM-061] |
 | **Self-audit** | Claims linter and dependency-pinning verifier run in CI [E:CLAIM-037] [E:CLAIM-038] |
@@ -218,7 +218,7 @@ stateDiagram-v2
     Ready --> [*]: close()
 ```
 
-Queries are serialized through a queue on one worker so that terminating a runaway query cannot corrupt other in-flight work [E:CLAIM-025].
+Each SQLite worker processes one query at a time. Worker deadlines cover execution after a slot is acquired [E:CLAIM-025] [E:CLAIM-063].
 
 ### 4.4 PostgreSQL execution path
 
@@ -454,7 +454,7 @@ The Keycloak test realm includes a token-exchange setup; see [OAUTH_IDP_SETUP.md
 | `execute_analytical_sql` | Validates and executes a read-only `SELECT` (`query`) | `analyst` |
 | `get_security_audit_log` | Returns recent audit events with a durability notice | `admin` |
 
-All tools accept an optional `token` argument for clients that cannot set HTTP headers.
+Tool argument tokens are disabled by default in production and OAuth configurations. Prefer the HTTP Authorization header or trusted stdio configuration [E:CLAIM-100].
 
 ### Resources
 
@@ -518,7 +518,7 @@ Permitted SQLite functions (`ALLOWED_FUNCTIONS`): `abs`, `avg`, `coalesce`, `cou
 
 The authorizer callback performs only in-memory set and counter checks and never re-enters the database, avoiding reentrancy hazards of the experimental `node:sqlite` API [E:CLAIM-026].
 
-### 8.3 PII protection across three independent points
+### 8.3 PII controls by engine
 
 ```mermaid
 flowchart LR
@@ -546,7 +546,7 @@ Which roles may read PII is decided by each role's `allow_pii` setting in the po
 
 Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fails closed with `BLOCKED_RATE_LIMIT` [E:CLAIM-044].
 
-**Shared limits across replicas.** By default limits are kept in each process. With `rate_limiting.store: redis` in the policy (or `MCP_SECURE_DB_RATE_LIMIT_STORE=redis`) and `MCP_SECURE_DB_REDIS_URL`, every replica enforces one shared limit: each check is a single atomic Redis script that uses Redis's own clock [E:CLAIM-073]. Principals are hashed (keyed by `MCP_SECURE_DB_REDIS_KEY_SECRET`) before they reach Redis. If Redis is unreachable or slower than `rate_limiting.command_timeout_seconds`, queries are **denied**, the audit entry records `ruleFired: rate_limit_store_unavailable`, `mcp_secure_db_rate_limit_store_errors_total` increases, and `/readyz` returns `503` [E:CLAIM-074]. Selecting Redis without a URL stops the server at startup instead of silently falling back to per-process limits.
+**Shared limits.** Set `rate_limiting.store: redis` and `MCP_SECURE_DB_REDIS_URL` for replicas. Admission failure denies queries. Returned rows are charged later and concurrent calls can exceed the threshold [E:CLAIM-073] [E:CLAIM-074].
 
 ### 8.5 Audit logging
 
@@ -556,6 +556,10 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 - **Rotation keeps history:** when the active file reaches its size limit it is renamed to `audit.jsonl.seg-<last seq>` and a new file starts with a `ROTATION_ANCHOR` entry linked to the previous segment. The newest `MCP_SECURE_DB_AUDIT_MAX_FILES` rotated segments are kept (0 keeps all), and `--verify-audit --include-rotated` checks every retained segment and the links between them [E:CLAIM-068].
 
 ---
+
+**Remote audit sinks.** Configure `audit.sinks` in the policy. The PostgreSQL sink uses a separate pool from `MCP_SECURE_DB_AUDIT_DATABASE_URL`. Provision the table through a migration account. The runtime writer needs schema usage, INSERT and SELECT on the ID column for conflict handling. Keep the query role read-only. See `docker/postgres/init/04-audit.sql` for a disposable test fixture with additional receipt verification grants. Never use fixture credentials outside testing [E:CLAIM-101].
+
+Webhook URLs and optional signing keys come from environment variables. Buffered exports can be lost on failure. `audit.fail_closed` checks configured sink health before execution. It does not confirm persistence of each event [E:CLAIM-101].
 
 ### 8.6 Human approval and break-glass
 
@@ -596,11 +600,11 @@ With an `aggregates` section, a role or agent with `aggregate_only: true` may re
 - Each returned group must cover at least `min_group_size` distinct entities (the table's `entity_key`); smaller groups are withheld and counted in `suppressedGroups`.
 - The gateway adds a hidden `COUNT(DISTINCT entity_key)` to the query. On PostgreSQL the insertion is checked by parsing the rewritten query again and comparing it with the original.
 - Row-level output, window functions, value-collecting aggregates (such as `group_concat`), protected tables inside CTEs or subqueries, and joins of two protected tables are refused. Templates that read a protected table are not available to aggregate-only callers.
-- Not covered yet: comparing two queries that differ by one entity (differencing), MIN/MAX revealing one member's value, and repeated queries. Noise (differential privacy) is a later phase.
+- Minimum group sizes and optional rounding do not prevent inference. Restrict extreme aggregates and filters explicitly. Numeric strings can remain unmodified [E:CLAIM-098].
 
 ### 8.9 Prompt-injection scanning and data boundaries
 
-Every SQL result is scanned for text aimed at the AI reading it [E:CLAIM-092]:
+When enabled, the scanner checks result data for instruction patterns [E:CLAIM-092].
 
 - Detectors look for instructions to ignore earlier rules, announced new instructions, chat-role markup, persona switches, attempts to steer the gateway's own tools, markdown links that send data out, and invisible or direction-changing characters. Column names are scanned too.
 - `injection_scan.mode`: `flag` (default; the result carries an `injectionScan` note), `redact` (flagged cells are replaced), `block` (the result is withheld), or `off`. Findings are audited and counted in `mcp_secure_db_injection_findings_total`.
@@ -613,7 +617,7 @@ Every SQL result is scanned for text aimed at the AI reading it [E:CLAIM-092]:
 
 | Requirement | Version |
 | :--- | :--- |
-| Node.js | `>= 22.13.0` (CI and Docker use Node 24 [E:CLAIM-011]) |
+| Node.js | `>= 24.12.0` (CI and Docker use Node 24 [E:CLAIM-011]) |
 | pnpm | 10 |
 | Docker (optional) | For the PostgreSQL integration suite and container image |
 
@@ -833,7 +837,7 @@ In HTTP mode, operational endpoints provide liveness, readiness, and zero-depend
 - `GET /healthz` — unauthenticated process liveness (`200 OK`).
 - `GET /readyz` — unauthenticated engine readiness check (`200 OK` when ready, `503 Service Unavailable` when degraded or shutting down; includes SQLite worker pool counts when applicable).
 
-**OpenTelemetry traces and audit export.** With `MCP_SECURE_DB_OTEL_ENABLED=true`, each MCP tool call becomes a `SERVER` span named `tools/call <tool>`, using the OpenTelemetry GenAI/MCP attribute names (`mcp.method.name`, `gen_ai.tool.name`, `gen_ai.operation.name=execute_tool`, `mcp.session.id`, `error.type`) plus `db.system.name` and `db.response.returned_rows` [E:CLAIM-075]. A caller's W3C `traceparent` in `params._meta` continues its trace. Principals appear only as hashes, and SQL text is attached only with `MCP_SECURE_DB_OTEL_INCLUDE_SQL=true`, after redaction. Every signed audit entry is also exported as an OTLP log record carrying `seq`, `prevHash` and `entryHash`, so a SIEM can spot gaps [E:CLAIM-076]. Export is best effort; the local hash-chained file stays the record of truth, and failed exports are counted in `mcp_secure_db_telemetry_export_failures_total`. Those MCP attribute names are still marked "Development" upstream and may change. When telemetry is off, no OpenTelemetry code is loaded.
+**Telemetry.** Set `MCP_SECURE_DB_OTEL_ENABLED=true` to export spans for calls entering the telemetry wrapper and send audit entries as OTLP logs. Early authorization denials may precede spans. Collector delivery is best effort [E:CLAIM-075] [E:CLAIM-076].
 
 **Load testing.** `docker-compose.load.yml` runs two gateway replicas behind nginx with PostgreSQL and Redis, and `load/k6/gateway.js` drives template, ad-hoc, must-refuse and mixed workloads. Method, results from one laptop, and sizing guidance are in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md); a short smoke run executes in CI [E:CLAIM-078]. PostgreSQL pool usage is exported as `mcp_secure_db_pg_pool_connections`, and queries that cannot get a connection are audited and counted [E:CLAIM-079].
 
@@ -871,7 +875,7 @@ docker compose down -v
 
 ## 12. Verification, Testing, and CI
 
-The test suite includes 547 automated tests across 35 test files [E:CLAIM-048]:
+Use the current Vitest output for totals. Live integration suites run separately [E:CLAIM-048]. Selected suites include
 
 - **Phase 3 Tamper-Evident Audit & Observability (`tests/phase3-audit-and-observability.test.ts`)**: Verifies SHA-256 and keyed HMAC-SHA256 hash-chaining, restart resumption, `ROTATION_ANCHOR` segment linking, tamper detection (1-byte edits, deletions, reordering, unsigned lines), CLI `--verify-audit` exit codes, authenticated `GET /metrics` (`401`/`403`/`200`), and `requestId` structured NDJSON correlation [E:CLAIM-060] [E:CLAIM-061].
 - **Phase 3 Multi-Tenant Isolation & RLS (`tests/phase3-multi-tenant-rls.test.ts`)**: Verifies `tenantId` extraction from OAuth claims, API keys, and `--stdio-tenant`, unspoofable `:ctx.tenant_id` template scoping, `require_tenant_id` fail-closed enforcement, and parameterized PostgreSQL `set_config('app.tenant_id', $1, true)` injection before `SET LOCAL ROLE` [E:CLAIM-062].
@@ -921,9 +925,9 @@ Pre-execution AST validation latencies were measured with `bench/validator.bench
 
 | Query Type | p50 Latency | p90 Latency | p95 Latency | p99 Latency | Throughput | Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Simple Projection** (`SELECT id, name, plan FROM customers`) | **0.334 ms** | 0.667 ms | 1.102 ms | 3.344 ms | 1668 ops/sec | [E:CLAIM-022] |
-| **Relational Join** (`customers` JOIN `api_usage`) | **0.395 ms** | 0.832 ms | 1.030 ms | 1.904 ms | 1848 ops/sec | [E:CLAIM-022] |
-| **Aggregate with Grouping** (`COUNT(*)`, `SUM()`, `GROUP BY`) | **0.725 ms** | 2.059 ms | 3.509 ms | 11.280 ms | 751 ops/sec | [E:CLAIM-022] |
+| **Simple Projection** | 0.394 ms | 0.808 ms | 1.297 ms | 5.39 ms | 1542.3 ops/sec | [E:CLAIM-022] |
+| **Relational Join** | 0.823 ms | 1.327 ms | 1.862 ms | 4.494 ms | 1061.1 ops/sec | [E:CLAIM-022] |
+| **Grouped aggregate** | 0.689 ms | 1.204 ms | 1.857 ms | 4.93 ms | 1085.3 ops/sec | [E:CLAIM-022] |
 
 Numbers are hardware- and load-dependent; re-run on your own machine:
 
@@ -1011,7 +1015,7 @@ mcp-secure-db/
 | :--- | :--- |
 | `sql.js` (previous engine) | Runs synchronously in WebAssembly on the calling thread and does not expose SQLite's `sqlite3_set_authorizer` or defensive-mode APIs in its standard wrapper |
 | `better-sqlite3` | Mature native addon, but requires native prebuilts or `node-gyp` toolchains across platforms and Node ABI versions |
-| **`node:sqlite` in `worker_threads` (selected)** | Built into Node `>= 22.13.0` with no native compilation; exposes `enableDefensive(true)`, `enableLoadExtension(false)`, and `setAuthorizer(...)` [E:CLAIM-026] |
+| **`node:sqlite` in `worker_threads` (selected)** | Built into Node `>= 24.12.0` with no native compilation; exposes `enableDefensive(true)`, `enableLoadExtension(false)`, and `setAuthorizer(...)` [E:CLAIM-026] |
 
 ### Other decisions
 
@@ -1053,7 +1057,7 @@ Roadmap items are intentions, not commitments, and carry no delivery claim.
 - [`docs/THREAT_MODEL.md`](THREAT_MODEL.md): Lethal-trifecta analysis, layer boundaries, and OWASP MCP / LLM Top 10 coverage matrix [E:CLAIM-047].
 - [`docs/TECHNICAL_REPORT.md`](TECHNICAL_REPORT.md): Comprehensive engineering report and forensic audit findings.
 - [`docs/CONTRIBUTION_BRIEF.md`](CONTRIBUTION_BRIEF.md): Partner brief and upstream contribution proposals for Manufact / `mcp-use`.
-- [`docs/CLAIMS.md`](CLAIMS.md): Complete claims ledger mapping every claim to verified evidence.
+- [`docs/CLAIMS.md`](CLAIMS.md): Evidence references and limitations for documented claims.
 - [`docs/FINDINGS.md`](FINDINGS.md): Register of all audit findings with root cause and remediation status.
 - [`docs/OPEN_QUESTIONS.md`](OPEN_QUESTIONS.md): Register of unverified external facts and future research items.
 

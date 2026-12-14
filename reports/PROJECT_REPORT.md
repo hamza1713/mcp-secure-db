@@ -1,5 +1,7 @@
 # mcp-secure-db: Project Report
 
+> **Historical snapshot.** This document describes a previous revision. Its measurements, release status, estimates and roadmap are historical. For this branch use [the evidence ledger](../docs/CLAIMS.md), the current README and fresh test results.
+
 - **Prepared for:** the project owner
 - **Date:** 1 December 2026
 - **Version covered:** v1.0.0 (`main` at `09221fb`, plus the unmerged docs commit `46e99d8` on branch `docs/handoff-and-stakeholder-report`)
@@ -27,7 +29,7 @@
 
 | Layer | Mechanism | Main files |
 |---|---|---|
-| 1. Role check | Default-deny RBAC on the MCP wire; tools/resources/prompts filtered per role; API keys, OAuth/OIDC JWTs, or a trusted stdio role | `src/security/rbac.ts`, `src/security/oauth-provider.ts`, `src/index.ts` |
+| 1. Role check | Default-deny RBAC on the MCP wire; tools/resources/prompts filtered per role; API keys, OAuth/OIDC JWTs, or a trusted stdio role | `src/security/rbac.ts`, `src/security/oauth-provider.ts`, `src/server.ts` |
 | 2. SQL validator | Lexical scanner + AST allowlists (tables, columns, functions); LIMIT injected/clamped. SQLite via `node-sql-parser`, PostgreSQL via the official parser (`libpg-query`, WASM) | `src/security/validator.ts`, `src/security/pg-ast-validator.ts` |
 | 3. Engine hardening | SQLite authorizer + defensive/read-only mode; PostgreSQL `BEGIN READ ONLY`, `SET LOCAL ROLE`, schema allowlist, row-level security | `src/database/sqlite-worker-code.ts`, `src/database/postgres-adapter.ts` |
 | 4. Worker sandbox | SQLite runs in a worker thread terminated at a hard deadline; PostgreSQL `statement_timeout` | `src/database/engine.ts` |
@@ -44,10 +46,10 @@ Legend: ✅ Complete (implemented, tested, documented) · 🟡 Partial (works wi
 
 | Feature | Status | Evidence / files |
 |---|---|---|
-| MCP server over HTTP (`/mcp`) and stdio | ✅ | `src/index.ts` (`createSecureMcpServer`, line 290), `src/cli.ts` |
-| Tools: `whoami`, `list_tables`, `describe_table`, `verify_query_safety`, `execute_analytical_sql`, `get_security_audit_log` | ✅ | `src/index.ts` lines ~1925 to 2120 |
-| Resources `schema://catalog`, `policy://security-rules`; prompts `executive_analytics`, `red_team_security_audit` | ✅ | `src/index.ts` lines ~2284 to 2340 |
-| Health/readiness probes `/healthz`, `/readyz`; Prometheus `/metrics` (admin or metrics token) | ✅ | `src/index.ts`, `src/observability/metrics.ts` |
+| MCP server over HTTP (`/mcp`) and stdio | ✅ | `src/server.ts` (`createSecureMcpServer`, line 290), `src/cli.ts` |
+| Tools: `whoami`, `list_tables`, `describe_table`, `verify_query_safety`, `execute_analytical_sql`, `get_security_audit_log` | ✅ | `src/server.ts` lines ~1925 to 2120 |
+| Resources `schema://catalog`, `policy://security-rules`; prompts `executive_analytics`, `red_team_security_audit` | ✅ | `src/server.ts` lines ~2284 to 2340 |
+| Health/readiness probes `/healthz`, `/readyz`; Prometheus `/metrics` (admin or metrics token) | ✅ | `src/server.ts`, `src/observability/metrics.ts` |
 | CLI: `--transport`, `--stdio-role`, `--validate-policy`, `--verify-audit`, `--version` | ✅ | `src/cli.ts` |
 | Declarative `policy.yaml` (Zod schema, live schema introspection, default-deny tables) | ✅ | `src/policy/schema.ts`, `src/policy/loader.ts`, `examples/policies/*.yaml` |
 | Custom roles (up to 32), rank precedence, per-role views | ✅ | `src/policy/loader.ts`, `tests/phase1-m1-custom-roles.test.ts` |
@@ -75,7 +77,7 @@ Legend: ✅ Complete (implemented, tested, documented) · 🟡 Partial (works wi
 |---|---|---|
 | Identity resolved once per call; `role~agent` grant keys | ✅ | `src/security/identity.ts`, `tests/phase2-m0-identity-grants.test.ts` |
 | Agents as separate identities (from `act`/`azp`/`client_id`), unknown agents denied | ✅ | `src/security/agent-identity.ts`, `tests/phase2-m1-agent-identity.test.ts`, `tests/integration/oauth-token-exchange.test.ts` |
-| Human approval (confirm / user step-up / second person) + break-glass | 🟡 | `src/security/approvals.ts`, `tests/phase2-m2-approvals.test.ts`. Works by "retry with `approval_id`"; **no in-chat approval prompt and no web approval page** |
+| Approval workflow | Partial | The optional OAuth approval page and retry with `approval_id` are implemented. An MCP in-chat prompt remains future work [E:CLAIM-096]. |
 | PII masking (email, last4, redact) and HMAC tokenization | 🟡 | `src/security/pii-transform.ts`, `tests/phase2-m3-pii-masking.test.ts`. End-to-end on SQLite; **PostgreSQL tested at validator level only**; tokenized columns cannot be joined on |
 | Minimum group size (aggregate-only roles) | 🟡 | `src/security/group-size.ts`, `tests/phase2-m4-group-size.test.ts`. Does not stop differencing attacks or MIN/MAX on single members; PostgreSQL validator-level tests only |
 | Prompt-injection scanning of returned data + boundary markers | 🟡 | `src/security/injection-scanner.ts`, `tests/phase2-m5-injection.test.ts`. Heuristic: the eval detected 8 of 12 attack samples and flagged 1 of 3 harmless samples (`bench/injection-eval/2026-12-01-results.json`) |
@@ -116,7 +118,7 @@ Legend: ✅ Complete (implemented, tested, documented) · 🟡 Partial (works wi
 | Area | Technology |
 |---|---|
 | Language | TypeScript 5.9.3 (strict), ES modules, ~16,300 lines in `src/` |
-| Runtime | Node.js ≥ 22.13 (`package.json` engines); CI and Docker use Node 24 (needed for `node:sqlite` authorizer) |
+| Runtime | Node.js 24.12.0 or newer. CI and Docker use Node 24. |
 | MCP framework | `mcp-use` 2.12.2 |
 | SQL parsing | `node-sql-parser` 5.4.0 (SQLite), `libpg-query` 18.2.4 (PostgreSQL, WASM) |
 | Databases | built-in `node:sqlite` (worker threads); PostgreSQL via `pg` 8.23.1 |
@@ -129,7 +131,7 @@ Legend: ✅ Complete (implemented, tested, documented) · 🟡 Partial (works wi
 ### 4.2 Request flow
 
 ```
-MCP client ──HTTP /mcp or stdio──▶ mcp-use server (src/index.ts)
+MCP client ──HTTP /mcp or stdio──▶ mcp-use server (src/server.ts)
   1. Identity resolved once (rbac.ts + identity.ts + agent-identity.ts) → frozen RequestIdentity, grant key "role" or "role~agent"
   2. Middleware: tools/list filtered; tools/call refused if grant lacks tool; OTel span starts
   3. Handler: agent template check → approval gate (approvals.ts) → rate budgets (user, then user+agent)
@@ -196,8 +198,8 @@ Observation: almost all functionality was written in about five weeks, with larg
 | Authentication | Good | Constant-time API-key comparison, JWKS-verified JWTs with exact issuer matching, demo tokens and insecure demo mode force-disabled when `NODE_ENV=production`. |
 | Secrets | Good, one caveat | `.env` is gitignored and not tracked; no secrets found in tracked files. Caveat: npm publishing still uses a long-lived `NPM_TOKEN` (granular, bypass-2FA) instead of npm trusted publishing. |
 | Input validation | Strong | AST allowlists, Zod-validated policy, sanitised self-reported agent metadata. |
-| Performance | Adequate | Validator p50 0.334 ms (`bench/results.json`). Load test: 200 req/s mixed across 2 replicas passed; saturation around 225 req/s, **measured on one laptop only**, and not re-measured after the Redis-client fix. |
-| Technical debt | Moderate | Very large files: `src/index.ts` 2,439 lines, `validator.ts` 1,702, `pg-ast-validator.ts` 1,598. Masking/group-size post-processing duplicated between `engine.ts` and `postgres-adapter.ts`. `node:sqlite` is still experimental in Node. Two overlapping "phase" numberings in file names. No TODO/FIXME markers found in `src/`, `scripts/`, `tests/`. |
+| Performance | Historical | The projection p50 in `bench/results.json` was 0.394 ms. See the load test guide for the separate two-replica workload. |
+| Technical debt | Moderate | Very large files: `src/server.ts` 2,439 lines, `validator.ts` 1,702, `pg-ast-validator.ts` 1,598. Masking/group-size post-processing duplicated between `engine.ts` and `postgres-adapter.ts`. `node:sqlite` is still experimental in Node. Two overlapping "phase" numberings in file names. No TODO/FIXME markers found in `src/`, `scripts/`, `tests/`. |
 | Docs drift | Minor | `.env.example` omits five variables the code reads: `MCP_SECURE_DB_TOKENIZE_KEY`, `MCP_SECURE_DB_ALERT_WEBHOOK_URL`, `MCP_SECURE_DB_ALLOW_ARG_TOKEN`, `MCP_SECURE_DB_OAUTH_ALGORITHMS`, `MCP_SECURE_DB_REQUEST_LOG`. `docs/PROJECT_HANDOFF.md` §4 says the Helm chart lives in `deploy/`; it is actually in `charts/`. |
 
 ### 6.3 Known bugs and limits
@@ -211,7 +213,7 @@ Observation: almost all functionality was written in about five weeks, with larg
 
 ## 7. Production Readiness
 
-**Estimated readiness: about 65% for self-hosted open-source use; about 25% as a commercial product.** Weighted overall: **≈ 55%**.
+**Readiness is unscored.** No independent production sign-off or commercial validation is recorded here.
 
 Justification: the engineering foundation (layered controls, tests, CI/CD, packaging, observability, Helm, release automation) is unusually complete for a five-week project. What is missing is what a security product needs before handling sensitive data at a customer (independent review, operational proof at realistic scale, backups/retention guidance) and everything needed to sell it.
 
@@ -261,13 +263,13 @@ Justification: the engineering foundation (layered controls, tests, CI/CD, packa
 - Agents treated as separate identities from verified OAuth claims, with intersection of user and agent rights.
 - Human approval levels and audited break-glass built into the gateway.
 - PII masking/tokenization and minimum group size at query level.
-- Tamper-evident audit chain plus OTel export; evidence ledger enforced by a linter (every claim traceable to a test).
+- Optional hash chaining and OTLP export. The claims linter checks tags and paths. Review the supporting evidence manually.
 - MIT, self-hosted, runs as stdio for desktop clients or as a Kubernetes service.
 
 ### 9.3 Where it is weaker
 
 - Only SQLite and PostgreSQL (code-based); most enterprise analytics data sits in warehouses `[ASSUMPTION]`.
-- No UI: policies are YAML, approvals are tool calls (code-based).
+- Policies are YAML. The optional OAuth approval page and retry with `approval_id` are implemented. An MCP in-chat prompt remains future work [E:CLAIM-096].
 - Single maintainer, five-week-old codebase, no independent audit (code/history-based).
 - No vendor backing or commercial support (repo-based).
 - Brand recognition against funded vendors `[ASSUMPTION]`.
@@ -282,7 +284,7 @@ Justification: the engineering foundation (layered controls, tests, CI/CD, packa
 | 2 | Critical | No defined product: no pricing, hosted offer, landing page, legal docs | Business | Cannot sell; only OSS adoption possible |
 | 3 | High | Warehouse support missing (Snowflake/BigQuery/Databricks) | Product | Limits addressable market to PostgreSQL/SQLite users |
 | 4 | High | Approval UX is "retry with `approval_id`" only; no UI | Product | Human-in-the-loop is a selling point but awkward to demo |
-| 5 | High | Bus factor of one; very large core files (`src/index.ts` 2,439 lines) | Technical/Business | Slows contributors and next agents; risk of regressions |
+| 5 | High | Bus factor of one; very large core files (`src/server.ts` 2,439 lines) | Technical/Business | Slows contributors and next agents; risk of regressions |
 | 6 | Medium | PostgreSQL masking and group size only validator-tested | Technical | Possible gaps on the main target database |
 | 7 | Medium | Load results from one laptop; not re-measured after perf fix | Technical | Capacity claims weak for buyers |
 | 8 | Medium | Injection scanner heuristic (8/12 detected, 1/3 false positive); Claude eval not run | Technical | Must keep marketing honest (it is) |
@@ -303,8 +305,8 @@ Justification: the engineering foundation (layered controls, tests, CI/CD, packa
 7. Re-run load tests on dedicated cloud hardware and publish sizing guidance. (M)
 
 ### Should-have soon after
-1. Refactor `src/index.ts` into per-tool modules and unify engine post-processing (P3-M0 engine interface). (M–L)
-2. Approval UX: web approval page and/or MCP in-chat prompt. (M)
+1. Refactor `src/server.ts` into per-tool modules and unify engine post-processing (P3-M0 engine interface). (M–L)
+2. Evaluate the additional value of an in-chat approval prompt.
 3. Grafana dashboards and alert rules; audit retention/backup guide with an immutable sink. (S–M)
 4. First warehouse backend (Snowflake or BigQuery, per design-partner demand). (L)
 5. Policy hot reload with validation and rollback. (M)

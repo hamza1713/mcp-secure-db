@@ -178,6 +178,8 @@ export interface TransformedOutput {
   table: string;
   column: string;
   kind: "email" | "last4" | "redact" | "tokenize";
+  /** 1-based projection column index so duplicate-name disambiguation cannot misalign masking. */
+  position?: number;
 }
 
 export interface ValidationResult {
@@ -191,8 +193,12 @@ export interface ValidationResult {
   violationReason?: string;
   /** PII columns selected for masking (pii_mode: transform). */
   transformedOutputs?: TransformedOutput[];
+  /** 1-based column positions corresponding 1:1 with `transformedOutputs`. */
+  transformedPositions?: number[];
   /** The top-level query has an ORDER BY. */
   orderedOutput?: boolean;
   /** Hidden per-group entity count added for aggregate-only access. */
   groupSizeColumn?: string;
+  /** Non-aggregate GROUP BY output column names (lowercase), for privacy post-processing. */
+  groupByColumns?: string[];
 }

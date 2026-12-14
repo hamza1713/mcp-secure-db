@@ -37,7 +37,7 @@ import {
 import { AuditLogger, auditLogger } from "./audit.js";
 import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
 import { applyPiiTransforms, readTokenizeKey, Tokenizer } from "../security/pii-transform.js";
-import { suppressSmallGroups } from "../security/group-size.js";
+import { applyAggregatePrivacyPostProcess, suppressSmallGroups } from "../security/group-size.js";
 import type { TransformedOutput } from "../types.js";
 import { SQLITE_WORKER_MODULE_SOURCE } from "./sqlite-worker-code.js";
 import type {
@@ -252,6 +252,8 @@ export class SecureDatabaseEngine {
       piiTransforms: policy.pii.transforms,
       aggregateOnlyRoles: policy.aggregateOnlyRoles ?? [],
       groupProtectedTables: policy.aggregates?.tables ?? {},
+      allowMinMax: policy.aggregates?.allowMinMax ?? false,
+      allowedAggregateFilterColumns: policy.aggregates?.allowedFilterColumns ?? {},
     });
   }
 
@@ -598,7 +600,8 @@ export class SecureDatabaseEngine {
     execCtx?: ExecutionContextOptions,
     transforms: TransformedOutput[] = [],
     orderedOutput = true,
-    groupSizeColumn?: string
+    groupSizeColumn?: string,
+    groupByColumns?: string[]
   ): Promise<QueryExecutionResult> {
     const activePolicy = this.getActivePolicy();
 
@@ -660,23 +663,34 @@ export class SecureDatabaseEngine {
             groupSizeColumn,
             activePolicy.aggregates.minGroupSize
           );
+          if (activePolicy.aggregates.noiseMode !== "none") {
+            applyAggregatePrivacyPostProcess(columns, rows, {
+              noiseMode: activePolicy.aggregates.noiseMode,
+              countRoundingStep: activePolicy.aggregates.countRoundingStep,
+              epsilon: activePolicy.aggregates.epsilon,
+              groupByColumns: new Set((groupByColumns ?? []).map((c) => c.toLowerCase())),
+            });
+          }
         }
 
         // Masking/tokenization of the permitted PII outputs (pii.transforms)
-        applyPiiTransforms(columns, rows, transforms, {
+        const transformedColumns = applyPiiTransforms(columns, rows, transforms, {
           tokenizer: transforms.some((t) => t.kind === "tokenize") ? this.getTokenizer() : null,
           tenantId: execCtx?.tenantId,
           shuffle: transforms.length > 0 && !orderedOutput,
         });
 
         // Layer 5: Result-level PII fail-closed check
+        const { piiColumns } = this.getActiveSchemaBundle();
         enforceResultPolicy({
           role,
           allowPii: roleHasPiiAccess(role, activePolicy.piiAccessRoles),
           columns,
           rows,
           extraSensitiveSubstrings: activePolicy.pii.extraSensitiveSubstrings,
-          transformedColumns: transforms.map((t) => t.output),
+          piiColumns,
+          piiAutoTagPatterns: activePolicy.pii.autoTagPatterns,
+          transformedColumns,
         });
 
         this.audit.log({
@@ -841,6 +855,13 @@ export class SecureDatabaseEngine {
     const queryToExecute = validation.sanitizedQuery || rawQuery;
     const limitApplied = validation.limitInjected ?? SQL_LIMITS.defaultLimit;
 
+    const transformedOutputs = (validation.transformedOutputs ?? []).map((o, i) => ({
+      ...o,
+      ...(validation.transformedPositions?.[i] !== undefined
+        ? { position: validation.transformedPositions[i] }
+        : {}),
+    }));
+
     return this.runInWorkerWithPolicy(
       queryToExecute,
       [],
@@ -849,9 +870,10 @@ export class SecureDatabaseEngine {
       "execute_analytical_sql",
       limitApplied,
       execCtx,
-      validation.transformedOutputs ?? [],
+      transformedOutputs,
       validation.orderedOutput ?? true,
-      validation.groupSizeColumn
+      validation.groupSizeColumn,
+      validation.groupByColumns
     );
   }
 

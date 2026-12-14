@@ -14,7 +14,7 @@ spec:
   selector:
     matchLabels:
       {{- include "mcp-secure-db.selectorLabels" . | nindent 6 }}
-  {{- if .Values.audit.persistence.enabled }}
+  {{- if and .Values.audit.persistence.enabled (has "ReadWriteOnce" .Values.audit.persistence.accessModes) }}
   strategy:
     # A ReadWriteOnce audit volume cannot attach to old and new pods at once.
     type: Recreate
@@ -77,6 +77,8 @@ spec:
               value: {{ .Values.config.logLevel | quote }}
             - name: MCP_SECURE_DB_AUDIT_PATH
               value: {{ .Values.audit.path | quote }}
+            - name: MCP_SECURE_DB_AUDIT_LOCAL_ENABLED
+              value: {{ .Values.audit.localEnabled | quote }}
             - name: MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS
               value: {{ .Values.config.shutdownDelaySeconds | quote }}
             - name: MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS
@@ -100,7 +102,7 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- if $secretName }}
-            {{- range $key := list "DATABASE_URL" "MCP_SECURE_DB_API_KEYS" "MCP_SECURE_DB_AUDIT_HMAC_KEY" "MCP_SECURE_DB_METRICS_TOKEN" "MCP_SECURE_DB_REDIS_URL" "MCP_SECURE_DB_REDIS_KEY_SECRET" }}
+            {{- range $key := list "DATABASE_URL" "MCP_SECURE_DB_API_KEYS" "MCP_SECURE_DB_AUDIT_HMAC_KEY" "MCP_SECURE_DB_METRICS_TOKEN" "MCP_SECURE_DB_REDIS_URL" "MCP_SECURE_DB_REDIS_KEY_SECRET" "MCP_SECURE_DB_AUDIT_DATABASE_URL" "MCP_SECURE_DB_AUDIT_WEBHOOK_URL" "MCP_SECURE_DB_AUDIT_WEBHOOK_SECRET" "MCP_SECURE_DB_ALERT_WEBHOOK_URL" "MCP_SECURE_DB_ALERT_WEBHOOK_SECRET" "MCP_SECURE_DB_APPROVAL_SECRET" }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:

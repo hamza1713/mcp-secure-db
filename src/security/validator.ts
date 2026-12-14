@@ -4,9 +4,14 @@ import { TableMetadata, TransformedOutput, UserRole, ValidationResult } from "..
 import { TABLE_METADATA } from "../database/seed.js";
 import {
   AGGREGATE_ONLY_ERROR_PREFIX,
-  ALLOWED_GROUP_AGGREGATES,
   GROUP_SIZE_COLUMN,
+  isAllowedGroupAggregate,
 } from "./group-size.js";
+import {
+  ObjectResolutionIndex,
+  buildObjectResolutionIndex,
+  resolveSqlObjectReference,
+} from "./object-names.js";
 import {
   ALLOWED_FUNCTIONS,
   ALLOWED_FUNCTIONS_POSTGRES,
@@ -57,6 +62,12 @@ export interface SQLValidatorOptions {
   aggregateOnlyRoles?: readonly string[];
   /** Protected table -> entity key column (lowercase). */
   groupProtectedTables?: Record<string, string>;
+  /** Allow MIN()/MAX() on protected tables for aggregate_only roles. Default false. */
+  allowMinMax?: boolean;
+  /** Protected table -> allowlisted filter column names (lowercase). */
+  allowedAggregateFilterColumns?: Record<string, readonly string[]>;
+  /** Unqualified table names that collide across multiple allowed schemas. */
+  ambiguousTables?: Iterable<string>;
 }
 
 interface ValidationState {
@@ -127,10 +138,33 @@ export class SQLValidator {
     this.piiTransforms = options.piiTransforms ?? {};
     this.aggregateOnlyRoles = new Set(options.aggregateOnlyRoles ?? []);
     this.groupProtectedTables = options.groupProtectedTables ?? {};
+    this.allowMinMax = options.allowMinMax ?? false;
+    this.allowedAggregateFilterColumns = Object.fromEntries(
+      Object.entries(options.allowedAggregateFilterColumns ?? {}).map(([t, cols]) => [
+        t.toLowerCase(),
+        new Set(cols.map((c) => c.toLowerCase())),
+      ])
+    );
+    const catalogKeys = Object.keys(this.tableMetadata ?? TABLE_METADATA);
+    this.objectIndex = buildObjectResolutionIndex(
+      [...catalogKeys, ...this.extraAllowedViews],
+      (options.allowedSchemas ?? defaultSchemas)[0] ?? defaultSchemas[0],
+      options.ambiguousTables ?? []
+    );
   }
 
   private readonly aggregateOnlyRoles: ReadonlySet<string>;
   private readonly groupProtectedTables: Record<string, string>;
+  private readonly allowMinMax: boolean;
+  private readonly allowedAggregateFilterColumns: Record<string, ReadonlySet<string>>;
+  private readonly objectIndex: ObjectResolutionIndex;
+
+  private resolveFromItemKey(item: any): string {
+    const schema = item?.db ? String(item.db).toLowerCase() : undefined;
+    const tbl = String(item?.table || "").toLowerCase();
+    const resolved = resolveSqlObjectReference(schema, tbl, this.objectIndex);
+    return resolved.ok ? resolved.canonical : schema ? `${schema}.${tbl}` : tbl;
+  }
 
   /** Base-table names referenced in FROM clauses anywhere in the tree (with repeats). */
   private collectFromTables(node: any, out: string[] = []): string[] {
@@ -141,7 +175,7 @@ export class SQLValidator {
     }
     if (Array.isArray(node.from)) {
       for (const item of node.from) {
-        if (item?.table && !item.expr) out.push(String(item.table).toLowerCase());
+        if (item?.table && !item.expr) out.push(this.resolveFromItemKey(item));
       }
     }
     for (const value of Object.values(node)) {
@@ -157,7 +191,7 @@ export class SQLValidator {
     if (node.ast || node.type === "select") return false;
     if (node.type === "aggr_func") {
       if (node.over) return false;
-      return ALLOWED_GROUP_AGGREGATES.has(String(node.name ?? "").toLowerCase());
+      return isAllowedGroupAggregate(String(node.name ?? ""), this.allowMinMax);
     }
     if (node.type === "function" && node.over) return false;
     if (node.type === "column_ref" || node.type === "star") return false;
@@ -165,22 +199,66 @@ export class SQLValidator {
   }
 
   /**
+   * Walks WHERE/HAVING/JOIN ON expressions to enforce `allowed_filter_columns`
+   * on a protected table when configured.
+   */
+  private checkAggregateFilterColumns(
+    node: any,
+    protectedTable: string,
+    protectedAlias: string,
+    allowedCols: ReadonlySet<string>,
+    totalFromCount: number,
+    refuse: (why: string) => never
+  ): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const n of node) {
+        this.checkAggregateFilterColumns(n, protectedTable, protectedAlias, allowedCols, totalFromCount, refuse);
+      }
+      return;
+    }
+    if (node.type === "column_ref") {
+      const col = this.extractColumnName(node.column).toLowerCase();
+      const tblQual = node.table ? String(node.table).toLowerCase() : "";
+      const targetsProtected =
+        tblQual === protectedAlias.toLowerCase() ||
+        tblQual === protectedTable.toLowerCase() ||
+        (!tblQual && totalFromCount === 1);
+      if (targetsProtected && col && col !== "*" && !allowedCols.has(col)) {
+        refuse(
+          `filter on column '${col}' is not permitted; allowed filter columns: ${[...allowedCols].join(", ") || "(none)"}.`
+        );
+      }
+      return;
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") {
+        this.checkAggregateFilterColumns(v, protectedTable, protectedAlias, allowedCols, totalFromCount, refuse);
+      }
+    }
+  }
+
+  /**
    * For aggregate-only roles reading a protected table: refuses row-level
    * output and appends COUNT(DISTINCT <alias>.<entity_key>) so the engine can
-   * drop small groups. Returns the hidden column name, or undefined.
+   * drop small groups. Returns the hidden column name and GROUP BY outputs, or undefined.
    */
-  private applyGroupSize(ast: any, state: ValidationState): string | undefined {
+  private applyGroupSize(
+    ast: any,
+    state: ValidationState
+  ): { column: string; groupByColumns: string[] } | undefined {
     if (!this.aggregateOnlyRoles.has(state.role)) return undefined;
     const used = [...state.tablesAccessed].filter((t) => this.groupProtectedTables[t]);
     if (used.length === 0) return undefined;
-    const refuse = (why: string) => {
+    const refuse = (why: string): never => {
       throw new Error(`${AGGREGATE_ONLY_ERROR_PREFIX} ${used.join(", ")}: ${why}`);
     };
     if (ast._next) refuse("UNION, INTERSECT and EXCEPT are not allowed.");
     const topLevel: Array<{ alias: string; table: string }> = [];
-    for (const item of Array.isArray(ast.from) ? ast.from : []) {
+    const fromList = Array.isArray(ast.from) ? ast.from : [];
+    for (const item of fromList) {
       if (item?.table && !item.expr) {
-        const table = String(item.table).toLowerCase();
+        const table = this.resolveFromItemKey(item);
         if (this.groupProtectedTables[table]) {
           topLevel.push({ alias: String(item.as || item.table), table });
         }
@@ -200,20 +278,43 @@ export class SQLValidator {
           ? [ast.groupby]
           : [];
     const groupKeys = new Set(groupItems.map((g) => JSON.stringify(g)));
+    const groupByColumns: string[] = [];
     for (const col of ast.columns) {
       if (typeof col?.as === "string" && col.as.toLowerCase() === GROUP_SIZE_COLUMN) {
         refuse(`'${GROUP_SIZE_COLUMN}' is a reserved output name.`);
       }
       const expr = col?.expr;
       if (!expr) refuse("SELECT * is not allowed.");
-      if (groupKeys.has(JSON.stringify(expr))) continue;
+      if (groupKeys.has(JSON.stringify(expr))) {
+        const outName =
+          typeof col.as === "string" && col.as
+            ? col.as.toLowerCase()
+            : expr.type === "column_ref"
+              ? this.extractColumnName(expr.column).toLowerCase()
+              : "";
+        if (outName) groupByColumns.push(outName);
+        continue;
+      }
       if (!this.onlyAggregated(expr)) {
+        const allowedList = this.allowMinMax
+          ? "COUNT, SUM, AVG, MIN, MAX"
+          : "COUNT, SUM, AVG (MIN/MAX require aggregates.allow_min_max: true)";
         refuse(
-          "return only GROUP BY columns and aggregates (COUNT, SUM, AVG, MIN, MAX); row-level values, window functions and value-collecting aggregates are not allowed."
+          `return only GROUP BY columns and aggregates (${allowedList}); row-level values, window functions and value-collecting aggregates are not allowed.`
         );
       }
     }
     const rel = topLevel[0];
+    const allowedFilters = this.allowedAggregateFilterColumns[rel.table];
+    if (allowedFilters) {
+      this.checkAggregateFilterColumns(ast.where, rel.table, rel.alias, allowedFilters, fromList.length, refuse);
+      this.checkAggregateFilterColumns(ast.having, rel.table, rel.alias, allowedFilters, fromList.length, refuse);
+      for (const item of fromList) {
+        if (item?.on) {
+          this.checkAggregateFilterColumns(item.on, rel.table, rel.alias, allowedFilters, fromList.length, refuse);
+        }
+      }
+    }
     ast.columns.push({
       expr: {
         type: "aggr_func",
@@ -227,7 +328,7 @@ export class SQLValidator {
       },
       as: GROUP_SIZE_COLUMN,
     });
-    return GROUP_SIZE_COLUMN;
+    return { column: GROUP_SIZE_COLUMN, groupByColumns };
   }
 
   /**
@@ -562,12 +663,12 @@ export class SQLValidator {
       transformed: [],
     };
 
-    let groupSizeColumn: string | undefined;
+    let grouped: { column: string; groupByColumns: string[] } | undefined;
     try {
       this.checkAstDepth(ast, 0);
       this.validateSelectNode(ast, state, new Set<string>(), 0);
       this.checkTransformedOutputUse(ast, state);
-      groupSizeColumn = this.applyGroupSize(ast, state);
+      grouped = this.applyGroupSize(ast, state);
     } catch (err: any) {
       return {
         valid: false,
@@ -631,10 +732,16 @@ export class SQLValidator {
       ...(state.transformed.length > 0
         ? {
             transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o),
+            transformedPositions: state.transformed.map((o) => o.position),
           }
         : {}),
       orderedOutput: Array.isArray(ast.orderby) && ast.orderby.length > 0,
-      ...(groupSizeColumn ? { groupSizeColumn } : {}),
+      ...(grouped
+        ? {
+            groupSizeColumn: grouped.column,
+            ...(grouped.groupByColumns.length > 0 ? { groupByColumns: grouped.groupByColumns } : {}),
+          }
+        : {}),
     };
   }
 
@@ -660,9 +767,10 @@ export class SQLValidator {
     const relations: Array<{ alias: string; table?: string }> = [];
     for (const item of Array.isArray(selectNode.from) ? selectNode.from : []) {
       if (item?.table && !item.expr) {
-        const table = String(item.table).toLowerCase();
+        const rawTable = String(item.table).toLowerCase();
+        const canonical = activeCtes.has(rawTable) && !item.db ? undefined : this.resolveFromItemKey(item);
         const alias = String(item.as || item.table).toLowerCase();
-        relations.push({ alias, table: activeCtes.has(table) ? undefined : table });
+        relations.push({ alias, table: canonical });
       } else {
         relations.push({ alias: String(item?.as || "").toLowerCase() });
       }
@@ -671,7 +779,7 @@ export class SQLValidator {
     const qualifier = expr.table ? String(expr.table).toLowerCase() : "";
     let candidates: string[];
     if (qualifier) {
-      const rel = relations.find((r) => r.alias === qualifier);
+      const rel = relations.find((r) => r.alias === qualifier || r.table === qualifier);
       if (!rel?.table) return false;
       candidates = [rel.table];
     } else {
@@ -986,28 +1094,34 @@ export class SQLValidator {
           );
         } else if (item.table) {
           const tableName = String(item.table).toLowerCase();
-          if (!activeCtes.has(tableName)) {
-            state.tablesAccessed.add(tableName);
-            localBaseTables.push(tableName);
-
+          const schemaName = item.db ? String(item.db).toLowerCase() : undefined;
+          if (schemaName || !activeCtes.has(tableName)) {
             if (tableName.startsWith("sqlite_")) {
               throw new Error(
                 `Access denied: SQLite system catalog table '${tableName}' is forbidden.`
               );
             }
 
+            const resolved = resolveSqlObjectReference(schemaName, tableName, this.objectIndex);
+            if (!resolved.ok) {
+              throw new Error(resolved.reason);
+            }
+            const canonicalName = resolved.canonical;
+            state.tablesAccessed.add(canonicalName);
+            localBaseTables.push(canonicalName);
+
             if (
-              !catalogMeta[tableName] &&
-              !this.extraAllowedViews.includes(tableName)
+              !catalogMeta[canonicalName] &&
+              !this.extraAllowedViews.includes(canonicalName)
             ) {
               throw new Error(
-                `Access denied: table '${tableName}' is not in the authorized catalog.`
+                `Access denied: table '${canonicalName}' is not in the authorized catalog.`
               );
             }
 
-            if (!state.allowedTables.has(tableName)) {
+            if (!state.allowedTables.has(canonicalName)) {
               throw new Error(
-                `Access denied: table '${tableName}' requires admin privileges.`
+                `Access denied: table '${canonicalName}' requires admin privileges.`
               );
             }
           }

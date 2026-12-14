@@ -8,6 +8,10 @@ node_modules
 dist
 .mcp-use
 coverage
+tmp
+output
+reports
+*.md
 data
 bench
 charts

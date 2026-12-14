@@ -17,6 +17,8 @@ export const DEFAULT_PII_AUTO_TAG_PATTERNS: readonly string[] = [
 ];
 
 const SAFE_IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const SAFE_OBJECT_IDENTIFIER_REGEX =
+  /^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?$/;
 const SAFE_TOOL_NAME_REGEX = /^[a-z][a-z0-9_]{1,63}$/;
 const NESTED_QUANTIFIER_REGEX = /\([^)]*[+*][^)]*\)[+*?]/;
 
@@ -46,10 +48,14 @@ export const RateLimitPolicySchema = z
 export const RolePolicySchema = z
   .object({
     tables: z
-      .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"))
+      .array(
+        z.string().regex(SAFE_OBJECT_IDENTIFIER_REGEX, "Invalid table identifier (use table or schema.table)")
+      )
       .default([]),
     views: z
-      .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid view identifier"))
+      .array(
+        z.string().regex(SAFE_OBJECT_IDENTIFIER_REGEX, "Invalid view identifier (use view or schema.view)")
+      )
       .default([]),
     pg_role: z
       .string()
@@ -102,7 +108,14 @@ export const ApprovalRuleSchema = z
       .object({
         /** The query reads any of these tables or views. */
         tables: z
-          .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"))
+          .array(
+            z
+              .string()
+              .regex(
+                SAFE_OBJECT_IDENTIFIER_REGEX,
+                "Invalid table identifier (use table or schema.table)"
+              )
+          )
           .min(1)
           .optional(),
         /** The caller is one of these agents ("*" = any agent). */
@@ -140,6 +153,12 @@ export const ApprovalsPolicySchema = z
     max_auth_age_seconds: z.number().int().min(30).max(86400).default(600),
     /** Let API-key and stdio callers approve (no fresh-login check is possible). Default false. */
     allow_non_oauth_approvers: z.boolean().default(false),
+    /** Emit PENDING_APPROVAL notifications to MCP_SECURE_DB_ALERT_WEBHOOK_URL. Default true. */
+    notify_on_pending: z.boolean().default(true),
+    /** External base URL used for signed approval links in notifications (e.g. https://gateway.example.com). */
+    public_base_url: z.string().url().optional(),
+    /** Lifetime in seconds for HMAC-signed approval deep-links. Default 900. */
+    magic_link_ttl_seconds: z.number().int().min(60).max(3600).default(900),
   })
   .strict();
 
@@ -171,7 +190,14 @@ export const AgentPolicySchema = z
     max_role: RoleNameSchema.optional(),
     /** Ceiling on tables and views, intersected with the user's role. */
     tables: z
-      .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"))
+      .array(
+        z
+          .string()
+          .regex(
+            SAFE_OBJECT_IDENTIFIER_REGEX,
+            "Invalid table identifier (use table or schema.table)"
+          )
+      )
       .optional(),
     /** Tools the agent may call (intersected with the user's role). Absent: all. */
     tools: z.array(z.string().regex(SAFE_TOOL_NAME_REGEX, "Invalid tool name")).optional(),
@@ -222,17 +248,80 @@ export const AggregatesPolicySchema = z
   .object({
     /** Smallest number of distinct entities a returned group may describe. */
     min_group_size: z.number().int().min(2).max(10000).default(10),
+    /** Allow MIN()/MAX() on protected tables for aggregate_only roles. Default false (prevents extreme-value leakage). */
+    allow_min_max: z.boolean().default(false),
+    /** Post-query privacy noise mode applied to aggregate counts/summaries. */
+    noise_mode: z.enum(["none", "rounding", "laplace"]).default("none"),
+    /** Count rounding bucket size when noise_mode is "rounding". */
+    count_rounding_step: z.number().int().min(2).max(1000).default(5),
+    /** Differential privacy epsilon when noise_mode is "laplace". */
+    epsilon: z.number().min(0.05).max(10).default(1.0),
+    /** Optional max aggregate queries per (principal, protected table) per hour. */
+    privacy_budget_per_hour: z.number().int().min(1).max(10000).optional(),
     /** Tables that describe people or other entities, and the column naming the entity. */
     tables: z
       .record(
-        z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table identifier"),
+        z
+          .string()
+          .regex(
+            SAFE_OBJECT_IDENTIFIER_REGEX,
+            "Invalid table identifier (use table or schema.table)"
+          ),
         z
           .object({
             entity_key: z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid column identifier"),
+            allowed_filter_columns: z
+              .array(z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid column identifier"))
+              .optional(),
           })
           .strict()
       )
       .default({}),
+  })
+  .strict();
+
+export const AuditSinkSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("postgres"),
+      schema: z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid PostgreSQL schema").default("mcp_audit"),
+      table: z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid PostgreSQL table").default("audit_log"),
+      batch_size: z.number().int().min(1).max(500).default(50),
+      flush_interval_ms: z.number().int().min(50).max(10000).default(250),
+      max_queue_size: z.number().int().min(100).max(100000).default(4096),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("webhook"),
+      url_env: z
+        .string()
+        .regex(/^[A-Z_][A-Z0-9_]*$/, "Must be an uppercase env var name")
+        .default("MCP_SECURE_DB_AUDIT_WEBHOOK_URL"),
+      hmac_secret_env: z
+        .string()
+        .regex(/^[A-Z_][A-Z0-9_]*$/, "Must be an uppercase env var name")
+        .default("MCP_SECURE_DB_AUDIT_WEBHOOK_SECRET"),
+      batch_size: z.number().int().min(1).max(500).default(50),
+      flush_interval_ms: z.number().int().min(50).max(10000).default(500),
+      max_queue_size: z.number().int().min(100).max(100000).default(4096),
+      timeout_ms: z.number().int().min(500).max(30000).default(3000),
+    })
+    .strict(),
+]);
+
+export const AuditPolicySchema = z
+  .object({
+    local_jsonl: z
+      .object({
+        enabled: z.boolean().default(true),
+        path: z.string().min(1).optional(),
+      })
+      .strict()
+      .default({ enabled: true }),
+    sinks: z.array(AuditSinkSchema).max(8).default([]),
+    /** When true, refuse new data queries if a remote audit sink queue is full or unhealthy. */
+    fail_closed: z.boolean().default(false),
   })
   .strict();
 
@@ -389,7 +478,12 @@ export const PiiPolicySchema = z
   .object({
     columns: z
       .record(
-        z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid table name in pii.columns"),
+        z
+          .string()
+          .regex(
+            SAFE_OBJECT_IDENTIFIER_REGEX,
+            "Invalid table name in pii.columns (use table or schema.table)"
+          ),
         z.array(
           z.string().regex(SAFE_IDENTIFIER_REGEX, "Invalid column name in pii.columns")
         )
@@ -401,13 +495,18 @@ export const PiiPolicySchema = z
       .default([...DEFAULT_PII_AUTO_TAG_PATTERNS]),
     extra_sensitive_substrings: z.array(z.string().min(6).max(128)).max(100).default([]),
     /**
-     * Opt-in masking per column ("table.column"): email (a***@domain), last4
-     * (****1234), redact ([REDACTED]) or tokenize (stable keyed token per tenant).
+     * Opt-in masking per column ("table.column" or "schema.table.column"):
+     * email (a***@domain), last4 (****1234), redact ([REDACTED]) or tokenize.
      * Applies only to roles/agents with pii_mode: transform.
      */
     transforms: z
       .record(
-        z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*$/, "Use table.column"),
+        z
+          .string()
+          .regex(
+            /^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?$/,
+            "Use table.column or schema.table.column"
+          ),
         z.enum(PII_TRANSFORM_KINDS)
       )
       .default({}),
@@ -461,6 +560,7 @@ export const PolicyFileSchema = z
     agent_identity: AgentIdentityPolicySchema.optional(),
     approvals: ApprovalsPolicySchema.optional(),
     aggregates: AggregatesPolicySchema.optional(),
+    audit: AuditPolicySchema.optional(),
     injection_scan: InjectionScanPolicySchema.optional(),
     break_glass: BreakGlassPolicySchema.optional(),
     agents: z

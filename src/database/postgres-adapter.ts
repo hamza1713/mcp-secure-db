@@ -39,7 +39,8 @@ import { disambiguateColumnNames } from "./row-utils.js";
 import { TenantContextRequiredError } from "../security/template-engine.js";
 import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
 import { applyPiiTransforms, readTokenizeKey, Tokenizer } from "../security/pii-transform.js";
-import { suppressSmallGroups } from "../security/group-size.js";
+import { applyAggregatePrivacyPostProcess, suppressSmallGroups } from "../security/group-size.js";
+import { maskedSchemaForPgRole } from "./pg-role-provisioner.js";
 import type { TransformedOutput } from "../types.js";
 
 const SAFE_PG_IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -139,6 +140,7 @@ export class PostgresQueryEngine implements QueryEngine {
   private tableMetadata: Record<string, TableMetadata>;
   private piiColumnsByTable: Record<string, Set<string>>;
   private allPiiColumns: Set<string>;
+  private ambiguousTables: Set<string> = new Set<string>();
   private validator: PostgresAstValidator;
   private pool: pg.Pool;
 
@@ -269,7 +271,15 @@ export class PostgresQueryEngine implements QueryEngine {
       piiTransforms: this.policy.pii.transforms ?? {},
       aggregateOnlyRoles: this.policy.aggregateOnlyRoles ?? [],
       groupProtectedTables: this.policy.aggregates?.tables ?? {},
+      allowMinMax: this.policy.aggregates?.allowMinMax ?? false,
+      allowedAggregateFilterColumns: this.policy.aggregates?.allowedFilterColumns ?? {},
+      ambiguousTables: this.ambiguousTables,
     });
+  }
+
+  /** Exposes the underlying pg.Pool for internal components such as PostgresAuditSink. */
+  public getPool(): pg.Pool {
+    return this.pool;
   }
 
   /** How a PII column is returned to a pii_mode: transform grant, if at all. */
@@ -302,6 +312,7 @@ export class PostgresQueryEngine implements QueryEngine {
     const client = await this.pool.connect();
     try {
       const res = await client.query<{
+        schema_name: string;
         table_name: string;
         row_estimate: string;
         column_name: string;
@@ -309,6 +320,7 @@ export class PostgresQueryEngine implements QueryEngine {
       }>(
         `
         SELECT
+          n.nspname AS schema_name,
           c.relname AS table_name,
           GREATEST(0, c.reltuples::bigint)::text AS row_estimate,
           a.attname AS column_name,
@@ -320,7 +332,7 @@ export class PostgresQueryEngine implements QueryEngine {
           AND c.relkind IN ('r', 'v', 'm', 'p')
           AND a.attnum > 0
           AND NOT a.attisdropped
-        ORDER BY c.relname, a.attnum
+        ORDER BY n.nspname, c.relname, a.attnum
         `,
         [this.options.allowedSchemas]
       );
@@ -329,15 +341,18 @@ export class PostgresQueryEngine implements QueryEngine {
 
       const byTable = new Map<string, IntrospectedTable>();
       for (const r of res.rows) {
+        const lowerSchema = r.schema_name.toLowerCase();
         const lowerTbl = r.table_name.toLowerCase();
-        let entry = byTable.get(lowerTbl);
+        const mapKey = `${lowerSchema}.${lowerTbl}`;
+        let entry = byTable.get(mapKey);
         if (!entry) {
           entry = {
             name: lowerTbl,
+            schema: lowerSchema,
             rowCount: Number(r.row_estimate) || 0,
             columns: [],
           };
-          byTable.set(lowerTbl, entry);
+          byTable.set(mapKey, entry);
         }
         entry.columns.push({ name: r.column_name, type: r.data_type });
       }
@@ -346,6 +361,7 @@ export class PostgresQueryEngine implements QueryEngine {
         [...byTable.values()],
         this.policy
       );
+      this.ambiguousTables = classified.ambiguousTables;
       if (Object.keys(classified.tableMetadata).length > 0) {
         this.tableMetadata = classified.tableMetadata;
         this.piiColumnsByTable = classified.piiColumnsByTable;
@@ -447,15 +463,19 @@ export class PostgresQueryEngine implements QueryEngine {
     role: Exclude<UserRole, "unauthenticated">
   ): string[] {
     const grants = this.grantPolicies();
+    const grant = Object.hasOwn(grants, role) ? grants[role] : undefined;
     const pgRole =
-      (Object.hasOwn(grants, role) ? grants[role].pgRole : "") ||
+      grant?.pgRole ||
       (Object.hasOwn(PG_ROLE_FOR, role) ? PG_ROLE_FOR[role] : "");
     if (!pgRole || !SAFE_PG_IDENTIFIER_REGEX.test(pgRole)) {
       throw new Error(
         `ConfigurationError: role '${role}' has no valid PostgreSQL role (pg_role).`
       );
     }
-    const quotedSchemas = this.options.allowedSchemas
+    const schemas = grant?.piiTransform
+      ? [maskedSchemaForPgRole(pgRole), ...this.options.allowedSchemas]
+      : this.options.allowedSchemas;
+    const quotedSchemas = [...new Set(schemas)]
       .map((s) => `"${s}"`)
       .join(", ");
 
@@ -488,8 +508,10 @@ export class PostgresQueryEngine implements QueryEngine {
     sanitizedSql?: string;
     limitInjected?: number;
     transformedOutputs?: TransformedOutput[];
+    transformedPositions?: number[];
     orderedOutput?: boolean;
     groupSizeColumn?: string;
+    groupByColumns?: string[];
   } {
     const res = this.validate(sql, role);
     if (!res.valid) {
@@ -503,8 +525,10 @@ export class PostgresQueryEngine implements QueryEngine {
       sanitizedSql: res.sanitizedQuery,
       limitInjected: res.limitInjected,
       transformedOutputs: res.transformedOutputs,
+      transformedPositions: res.transformedPositions,
       orderedOutput: res.orderedOutput,
       groupSizeColumn: res.groupSizeColumn,
+      groupByColumns: res.groupByColumns,
     };
   }
 
@@ -611,6 +635,12 @@ export class PostgresQueryEngine implements QueryEngine {
 
     const sanitizedSql = validation.sanitizedSql;
     const limitApplied = validation.limitInjected ?? SQL_LIMITS.defaultLimit;
+    const piiTransforms = (validation.transformedOutputs ?? []).map((o, i) => ({
+      ...o,
+      ...(validation.transformedPositions?.[i] !== undefined
+        ? { position: validation.transformedPositions[i] }
+        : {}),
+    }));
     return this.executeValidatedSql(
       sanitizedSql,
       role,
@@ -620,9 +650,10 @@ export class PostgresQueryEngine implements QueryEngine {
       "execute_analytical_sql",
       {
         ...execCtx,
-        piiTransforms: validation.transformedOutputs ?? [],
+        piiTransforms,
         orderedOutput: validation.orderedOutput ?? true,
         groupSizeColumn: validation.groupSizeColumn,
+        groupByColumns: validation.groupByColumns,
       }
     );
   }
@@ -776,11 +807,19 @@ export class PostgresQueryEngine implements QueryEngine {
           execCtx.groupSizeColumn,
           this.policy.aggregates.minGroupSize
         );
+        if (this.policy.aggregates.noiseMode !== "none") {
+          applyAggregatePrivacyPostProcess(columns, rows, {
+            noiseMode: this.policy.aggregates.noiseMode,
+            countRoundingStep: this.policy.aggregates.countRoundingStep,
+            epsilon: this.policy.aggregates.epsilon,
+            groupByColumns: new Set((execCtx.groupByColumns ?? []).map((c) => c.toLowerCase())),
+          });
+        }
       }
 
       // Masking/tokenization of the permitted PII outputs (pii.transforms)
       const transforms = execCtx?.piiTransforms ?? [];
-      applyPiiTransforms(columns, rows, transforms, {
+      const transformedColumns = applyPiiTransforms(columns, rows, transforms, {
         tokenizer: transforms.some((t) => t.kind === "tokenize") ? this.getTokenizer() : null,
         tenantId: execCtx?.tenantId,
         shuffle: transforms.length > 0 && !(execCtx?.orderedOutput ?? true),
@@ -793,7 +832,9 @@ export class PostgresQueryEngine implements QueryEngine {
         columns,
         rows,
         extraSensitiveSubstrings: this.policy.pii.extraSensitiveSubstrings,
-        transformedColumns: transforms.map((t) => t.output),
+        piiColumns: this.allPiiColumns,
+        piiAutoTagPatterns: this.policy.pii.autoTagPatterns,
+        transformedColumns,
       });
 
       this.audit.log({
@@ -906,8 +947,19 @@ export class PostgresQueryEngine implements QueryEngine {
       });
       throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      let rollbackErr: unknown;
+      try {
+        await client.query("ROLLBACK");
+      } catch (err) {
+        rollbackErr = err;
+      }
+      client.release(
+        rollbackErr instanceof Error
+          ? rollbackErr
+          : rollbackErr
+            ? new Error(String(rollbackErr))
+            : undefined
+      );
     }
   }
 

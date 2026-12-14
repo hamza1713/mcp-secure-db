@@ -4,7 +4,7 @@
 FROM node:24-slim AS builder
 WORKDIR /app
 
-RUN corepack enable pnpm
+RUN corepack enable pnpm && corepack prepare pnpm@10.34.10 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile

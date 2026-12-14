@@ -60,7 +60,12 @@ describe("policy", () => {
     );
     expect(p.aggregateOnlyRoles).toEqual(expect.arrayContaining(["analyst~reporter", "admin~reporter"]));
     expect(p.aggregateOnlyRoles).not.toContain("analyst");
-    expect(p.aggregates).toEqual({ minGroupSize: 3, tables: { customers: "id", api_usage: "customer_id" } });
+    expect(p.aggregates).toMatchObject({
+      minGroupSize: 3,
+      allowMinMax: false,
+      noiseMode: "none",
+      tables: { customers: "id", api_usage: "customer_id" },
+    });
   });
 
   it("has no effect without an aggregates section", () => {

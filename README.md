@@ -4,11 +4,11 @@
 
 **Give AI agents read-only access to your database without trusting the agent.**
 
-An MCP server that lets Claude, Cursor or any MCP client run analytical SQL behind six independent safety layers, so a confused or prompt-injected agent cannot write, read restricted columns, or run away with your database.
+An MCP server for read-only analytics with configurable roles, SQL checks, and result policies. SQLite and PostgreSQL enforce different controls. Effective protection depends on the database grants, policy and deployment.
 
 [![CI](https://github.com/hamza1713/mcp-secure-db/actions/workflows/ci.yml/badge.svg)](https://github.com/hamza1713/mcp-secure-db/actions/workflows/ci.yml)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
-![Node](https://img.shields.io/badge/Node.js-22.13+-339933?logo=node.js&logoColor=white)
+![Node](https://img.shields.io/badge/Node.js-24.12+-339933?logo=node.js&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-6E56CF)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-supported-4169E1?logo=postgresql&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
@@ -36,18 +36,18 @@ The OWASP MCP Top 10 lists command injection, prompt injection through contextua
 
 ## What it does
 
-- **Read-only, enforced three times.** The SQL validator, the SQLite authorizer and the engine's read-only mode each block writes on their own [E:CLAIM-006] [E:CLAIM-026].
+- **Read-only queries.** SQLite combines validation, a compile-time authorizer and query-only mode. PostgreSQL combines validation with read-only transactions and operator-managed roles [E:CLAIM-006] [E:CLAIM-026] [E:CLAIM-043].
 - **Role-aware.** Each caller sees only the tools, tables and columns their role allows; unauthenticated callers get almost nothing [E:CLAIM-017] [E:CLAIM-015]. Define your own roles in the policy file [E:CLAIM-069].
-- **PII stays hidden.** Restricted columns are blocked in the query, at the engine and again in the results, including through aliases, views and CTEs [E:CLAIM-020].
-- **No runaway queries.** Queries run in a worker thread that is killed at a hard deadline [E:CLAIM-025].
-- **Zero LLM calls in the safety path.** Validation is plain code: predictable, fast and not injectable [E:CLAIM-003].
-- **Every call is recorded.** A tamper-evident, hash-chained audit log you can verify from the CLI [E:CLAIM-060].
+- **Sensitive data controls.** Restrict declared columns and scan results for selected patterns. Review database grants and classify your own schema [E:CLAIM-020].
+- **Execution deadlines.** SQLite terminates a worker on timeout. PostgreSQL limits statement execution. Queueing adds latency [E:CLAIM-025] [E:CLAIM-043].
+- **Local validation.** SQL policy checks do not call a language model [E:CLAIM-003].
+- **Verifiable audit trail.** Query and policy events can be logged to hash-chained JSONL with optional HMAC. Use the CLI to verify retained entries. Export is buffered and delivery can fail [E:CLAIM-060] [E:CLAIM-101].
 - **Works with your database.** SQLite out of the box, PostgreSQL with read-only transactions and least-privilege roles [E:CLAIM-043] [E:CLAIM-050].
 - **Agents are separate identities.** An AI agent acting for a person is identified from the verified token and gets only the overlap of that person's role and its own policy entry; undeclared agents are refused [E:CLAIM-081] [E:CLAIM-082].
 - **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, on a web approval page after signing in at your identity provider or with the `approve_query` tool, with a time-limited, audited break-glass for emergencies [E:CLAIM-086] [E:CLAIM-088] [E:CLAIM-096].
 - **Mask instead of block.** Opt-in masking or tokenization of PII columns, and aggregate-only access that withholds groups below a minimum size [E:CLAIM-090] [E:CLAIM-091].
-- **Planted instructions are flagged.** Returned data is scanned for prompt injection and wrapped in per-response boundary markers [E:CLAIM-092].
-- **Runs as several copies.** Rate limits can be shared through Redis and block queries if Redis is unreachable; tool calls and audit entries export over OpenTelemetry [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
+- **Untrusted results.** An optional heuristic scanner flags suspected instructions. It has both misses and false positives [E:CLAIM-092] [E:CLAIM-093].
+- **Multiple replicas.** Redis can share rate counters and approvals. Row accounting happens after execution. Optional OpenTelemetry exports spans and audit logs [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
 
 ## How it works
 
@@ -66,18 +66,18 @@ flowchart LR
     L5 -. deny .-> X
 ```
 
-A query reaches the database only if **every** layer accepts it. Each layer can reject it on its own.
+Access and SQL checks precede execution. Result checks and row accounting happen afterwards. Worker isolation is specific to SQLite.
 
 | Layer | Stops | Evidence |
 | :--- | :--- | :--- |
 | 1. Role check on the MCP wire | Unauthenticated callers, tools above the caller's role | [E:CLAIM-015] [E:CLAIM-017] |
 | 2. SQL validator (lexer + AST) | Writes, stacked queries, comment smuggling, unknown functions, Cartesian joins | [E:CLAIM-004] [E:CLAIM-005] [E:CLAIM-018] [E:CLAIM-019] |
 | 3. Engine hardening | Parser bypasses, extension loading, writes via engine features | [E:CLAIM-026] |
-| 4. Worker sandbox | Runaway recursion and event-loop blocking | [E:CLAIM-025] |
+| 4. Execution limits | SQLite worker termination or PostgreSQL statement timeout | [E:CLAIM-025] [E:CLAIM-043] |
 | 5. Result policy | PII leaking through aliases, expressions or wildcards; marks data as untrusted | [E:CLAIM-020] [E:CLAIM-046] |
-| 6. Budgets and audit | Bulk scraping through many small queries; unrecorded actions | [E:CLAIM-044] [E:CLAIM-060] |
+| 6. Budgets and audit | Query admission, post-query row accounting and selected audit events | [E:CLAIM-044] [E:CLAIM-060] |
 
-Every result an agent receives is wrapped like this, so the calling model is told not to follow instructions found inside data [E:CLAIM-046]:
+SQL results include a notice that row content is untrusted [E:CLAIM-046].
 
 ```json
 {
@@ -89,13 +89,13 @@ Every result an agent receives is wrapped like this, so the calling model is tol
 
 ## Quick start
 
-Requires Node.js 22.13 or newer and pnpm.
+Use Node.js 24.12.0 or newer and pnpm 10. SQLite requires both `setAuthorizer` and `enableDefensive` [E:CLAIM-026].
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm test          # test suite + claims linter + dependency pinning check
 pnpm run showcase  # 6-stage guided run of the security controls
-pnpm dev           # start the server locally (copy .env.example to .env first)
+pnpm dev           # start the server locally (copy .env.example only if .env does not exist)
 ```
 
 **Use it from Claude Desktop or Cursor** over `stdio` [E:CLAIM-059]:
@@ -117,7 +117,7 @@ pnpm dev           # start the server locally (copy .env.example to .env first)
 
 **Docker:** `docker build -t mcp-secure-db . && docker run --rm -p 8000:8000 mcp-secure-db` runs as a non-root user [E:CLAIM-011].
 
-**Releases** ship as an npm package, a container image on GHCR and a Helm chart; see [docs/RELEASING.md](docs/RELEASING.md) and the [install commands](docs/REFERENCE.md#install-a-release-npm-container-image-helm).
+**Tagged releases** are distributed as an npm package, a container image on GHCR and a Helm chart; see [docs/RELEASING.md](docs/RELEASING.md) and the [install commands](docs/REFERENCE.md#install-a-release-npm-container-image-helm).
 
 ## Who it's for
 
@@ -127,15 +127,15 @@ pnpm dev           # start the server locally (copy .env.example to .env first)
 
 ## Evidence
 
-Every claim in this README is tagged with an evidence ID that maps to a test, file or benchmark in the [claims ledger](docs/CLAIMS.md). A claims linter fails CI if a number or claim has no supported evidence [E:CLAIM-037].
+The [claims ledger](docs/CLAIMS.md) links statements to code, tests and benchmarks. The linter checks tags and file references. Reviewers must verify that the evidence still supports the wording [E:CLAIM-037].
 
-- **Test suite:** 547 automated tests across 35 test files [E:CLAIM-048], plus live Redis and Keycloak tests in CI [E:CLAIM-073] [E:CLAIM-077]
+- **Tests:** `pnpm test` runs the default suite. Live PostgreSQL, Redis and Keycloak tests run separately with `pnpm run test:integration` [E:CLAIM-048] [E:CLAIM-073] [E:CLAIM-077].
 - **Load testing:** k6 scenarios against two replicas behind a load balancer, with results and sizing notes in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) [E:CLAIM-078]
 - **Bypass corpus:** 32 categorized attack vectors [E:CLAIM-039]
 - **Differential testing:** the validator and the real SQLite engine are checked against each other for disagreements [E:CLAIM-040]
 - **Fuzzing:** 300 generated and mutated queries checked against safety invariants [E:CLAIM-041]
 - **Self red-team:** 32 adversarial cases, all required to fail closed [E:CLAIM-042]
-- **Validator latency:** p50 0.334 ms on a simple projection, measured locally; re-run with `pnpm run bench` [E:CLAIM-022]
+- **Validator benchmark:** The [archived run](bench/results.json) recorded a projection p50 of 0.394 ms. This excludes database and transport latency [E:CLAIM-022].
 
 ## OWASP MCP Top 10
 
@@ -145,8 +145,8 @@ Mapped against the official OWASP MCP Top 10 (2025, beta). The server **addresse
 
 - **It does not stop prompt injection itself.** It limits what an injected agent can *do*; it cannot stop an agent from reading data its role is allowed to read [E:CLAIM-046].
 - **Inference is still possible** across columns a role may legitimately query.
-- **Rate limits are per process by default** and reset on restart; use the Redis store when running more than one copy [E:CLAIM-073].
-- **Reference implementation.** Tests were written alongside the code; get an independent security review before any production deployment.
+- **Rate limits** default to process memory. Configure Redis in the policy for replicas. Concurrent queries can exceed a row budget [E:CLAIM-044] [E:CLAIM-073].
+- **Reference implementation.** Use synthetic data for evaluation. Validate tenant isolation, template limits and audit delivery on your deployment and obtain an independent review before handling customer data.
 - **No compliance claim.** No claim of GDPR, HIPAA, SOC 2 or PCI compliance is made; that is out of scope.
 
 The complete list is in the [full reference](docs/REFERENCE.md#14-limitations-and-non-goals).

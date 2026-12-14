@@ -18,7 +18,7 @@ export async function setup() {
     await client.query("SELECT 1");
   } catch (err: any) {
     throw new Error(
-      `PostgreSQLIntegrationUnavailable: Unable to connect to PostgreSQL at ${url} (${err.message}). Integration tests fail closed and will not silently skip.`
+      `PostgreSQLIntegrationUnavailable: Unable to connect to the configured PostgreSQL fixture (${err.message}). Integration tests fail closed and will not silently skip.`
     );
   } finally {
     await client.end().catch(() => {});

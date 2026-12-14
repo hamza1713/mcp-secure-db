@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AuditLogEntry, UserRole } from "../types.js";
 import { GRANT_KEY_SEPARATOR, baseRoleOf } from "../security/identity.js";
+import type { AuditSinkDriver, AuditSinkStats } from "./audit-sinks.js";
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB rotation threshold
 const DEFAULT_MAX_ROTATED_FILES = 5;
@@ -477,6 +478,8 @@ export interface AuditLoggerOptions {
    * MCP_SECURE_DB_AUDIT_MAX_FILES; 0 keeps every segment.
    */
   maxRotatedFiles?: number;
+  /** When true, assertWritable() throws if any durable sink is unhealthy/full. */
+  failClosed?: boolean;
 }
 
 /**
@@ -498,6 +501,8 @@ export class AuditLogger {
   private dirEnsured = false;
   private persistenceFailureWarned = false;
   private sinks: Array<(entry: AuditLogEntry) => void> = [];
+  private drivers: AuditSinkDriver[] = [];
+  private failClosed = false;
   private chainInitialized = false;
   private lastSeq = 0;
   private lastHash = AUDIT_GENESIS_HASH;
@@ -516,20 +521,23 @@ export class AuditLogger {
       Number.isInteger(envMaxFiles) && envMaxFiles >= 0
         ? envMaxFiles
         : DEFAULT_MAX_ROTATED_FILES;
+    const envLocalEnabled = process.env.MCP_SECURE_DB_AUDIT_LOCAL_ENABLED?.trim().toLowerCase();
+    const defaultLocalPersistence = envLocalEnabled === "false" ? false : true;
 
     if (typeof options === "number") {
       this.maxSize = options;
       this.logFilePath = defaultPath;
-      this.persistentLoggingEnabled = true;
+      this.persistentLoggingEnabled = defaultLocalPersistence;
       this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
       this.tailReadBytes = DEFAULT_TAIL_READ_BYTES;
       this.hmacKey = envHmac;
     } else {
       this.maxSize = options.maxSize ?? 100;
       this.logFilePath = options.logFilePath ?? defaultPath;
-      this.persistentLoggingEnabled = options.enablePersistence ?? true;
+      this.persistentLoggingEnabled = options.enablePersistence ?? defaultLocalPersistence;
       this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
       this.tailReadBytes = options.tailReadBytes ?? DEFAULT_TAIL_READ_BYTES;
+      this.failClosed = options.failClosed ?? false;
       if (options.maxRotatedFiles !== undefined) {
         this.maxRotatedFiles = Math.max(0, Math.trunc(options.maxRotatedFiles));
       }
@@ -724,8 +732,15 @@ export class AuditLogger {
       }
     }
 
-    // Fan out to export sinks only after the entry is signed and written, so the
-    // local chain stays the record of truth. A failing sink never blocks auditing.
+    // Fan out to export sinks and async durable drivers only after the entry is
+    // signed and written, so the local chain stays the record of truth.
+    for (const driver of this.drivers) {
+      try {
+        driver.enqueue(fullEntry);
+      } catch {
+        // driver tracks its own failure metrics
+      }
+    }
     for (const sink of this.sinks) {
       try {
         sink(fullEntry);
@@ -735,6 +750,58 @@ export class AuditLogger {
     }
 
     return fullEntry;
+  }
+
+  /** Registers an async durable audit sink driver (PostgreSQL, Webhook, etc.). */
+  registerDriver(driver: AuditSinkDriver): () => void {
+    this.drivers.push(driver);
+    return () => {
+      this.drivers = this.drivers.filter((d) => d !== driver);
+    };
+  }
+
+  setFailClosed(enabled: boolean): void {
+    this.failClosed = enabled;
+  }
+
+  setPersistentLoggingEnabled(enabled: boolean): void {
+    this.persistentLoggingEnabled = enabled;
+  }
+
+  /** Initializes all registered durable sink drivers. */
+  async initDrivers(): Promise<void> {
+    await Promise.all(this.drivers.map((d) => d.init()));
+  }
+
+  /** Flushes all buffered durable sink drivers (used before shutdown). */
+  async flushDrivers(): Promise<void> {
+    await Promise.allSettled(this.drivers.map((d) => d.flush()));
+  }
+
+  /** Closes all registered durable sink drivers cleanly. */
+  async closeDrivers(): Promise<void> {
+    await Promise.allSettled(this.drivers.map((d) => d.close()));
+  }
+
+  /** Returns per-driver queue/delivery health stats. */
+  getDriverStats(): Record<string, AuditSinkStats> {
+    const out: Record<string, AuditSinkStats> = {};
+    for (const d of this.drivers) {
+      out[d.name] = d.getStats();
+    }
+    return out;
+  }
+
+  /** Throws when fail_closed is enabled and any configured durable sink is unhealthy/full. */
+  assertWritable(): void {
+    if (!this.failClosed || this.drivers.length === 0) return;
+    const unhealthy = this.drivers.filter((d) => !d.getStats().healthy);
+    if (unhealthy.length > 0) {
+      const names = unhealthy.map((d) => d.name).join(", ");
+      throw new Error(
+        `AuditUnavailable: durable audit sink (${names}) is unhealthy or backpressured; failing closed.`
+      );
+    }
   }
 
   /** Registers a callback that receives every signed entry (e.g. OTLP export). */

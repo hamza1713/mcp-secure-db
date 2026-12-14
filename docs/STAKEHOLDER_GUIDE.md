@@ -108,12 +108,12 @@ A query only reaches the user if **every** layer accepts it. Every denial is log
 
 | # | Layer | What it actually does | Key file |
 | :-: | :--- | :--- | :--- |
-| 1 | **Identity & RBAC** | No/invalid credentials → only `whoami`. OAuth/OIDC JWTs verified against the IdP's keys, or API keys compared in constant time. Tools the caller can't use are hidden from the tool list entirely. | `src/security/rbac.ts`, `src/index.ts` |
+| 1 | **Identity & RBAC** | No/invalid credentials → only `whoami`. OAuth/OIDC JWTs verified against the IdP's keys, or API keys compared in constant time. Tools the caller can't use are hidden from the tool list entirely. | `src/security/rbac.ts`, `src/server.ts` |
 | 2 | **SQL validator** | Parses SQL into a syntax tree (node-sql-parser for SQLite; the *official PostgreSQL parser* compiled to WebAssembly for Postgres). Rejects writes, multi-statements, comments, dangerous functions, Cartesian joins; checks every table/column through CTEs, subqueries and unions; forces a `LIMIT`. | `src/security/validator.ts`, `src/security/pg-ast-validator.ts` |
 | 3 | **Engine sandbox** | SQLite runs in isolated worker threads, read-only, extensions off, with a SQLite-native *authorizer* that re-checks tables/columns/functions. PostgreSQL runs in a `READ ONLY` transaction under a least-privilege DB role with column grants. | `src/database/engine.ts`, `sqlite-worker-code.ts`, `postgres-adapter.ts` |
 | 4 | **Hard deadline** | Queries over the time budget are killed (worker terminated and respawned; `statement_timeout` on Postgres). | same |
 | 5 | **Result policy** | Scans returned column names *and values* for PII patterns before returning; marks all data as untrusted so the calling model treats it as data, not instructions. | `src/security/result-policy.ts` |
-| 6 | **Rate limits & audit** | Per-principal query-per-minute and rows-per-hour budgets. Every event appended to a SHA-256/HMAC hash-chained JSONL log that can be cryptographically verified. | `src/security/rate-limiter.ts`, `src/database/audit.ts` |
+| 6 | **Rate limits and audit** | Query admission and row accounting are separate. Optional JSONL records can be hash chained and verified. External delivery may fail. | `src/server.ts`, `src/database/audit.ts` |
 
 **Defense in depth is real here:** PII is blocked at three independent points (validator, DB authorizer/grants, result scan), so a bug in one layer doesn't leak data.
 
@@ -135,14 +135,14 @@ src/
   database/              QueryEngine interface, SQLite worker pool, Postgres adapter,
                          hash-chained audit logger, demo seed
   observability/         Prometheus metrics, NDJSON logger
-tests/                   ~300 tests: unit, bypass corpus, fuzzing, differential,
+tests/                   Unit, bypass corpus, fuzzing, differential,
                          red-team, multi-tenant RLS, live Postgres integration
 docs/                    Threat model, claims ledger, technical report, findings
 examples/policies/       4 ready-to-use policy files
 docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 ```
 
-**Tech stack:** TypeScript 5.9 · Node.js 22.13+/24 · `mcp-use` SDK 2.12.2 · `node:sqlite` · `pg` · `libpg-query` (PostgreSQL 18 parser, WASM) · Zod · Vitest · Docker · GitHub Actions. All dependencies pinned exactly and integrity-verified in CI.
+**Tech stack:** TypeScript 5.9 · Node.js 24.12.0+ · `mcp-use` SDK 2.12.2 · `node:sqlite` · `pg` · `libpg-query` (PostgreSQL 18 parser, WASM) · Zod · Vitest · Docker · GitHub Actions. All dependencies pinned exactly and integrity-verified in CI.
 
 ---
 
@@ -150,13 +150,13 @@ docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 
 | Signal | Detail |
 | :--- | :--- |
-| Automated tests | Full suite passing across 28 files, TypeScript typecheck clean (verified locally on 30 Nov 2026, Node 24.12) [E:CLAIM-048]. The live PostgreSQL integration suite also passes against a local PostgreSQL 17 container and runs in CI. |
-| Adversarial testing | 32-vector public bypass corpus, 32-vector self red-team, 31 PostgreSQL-specific attacks (`DO $$`, `COPY TO PROGRAM`, data-modifying CTEs…). |
-| Differential testing | 80+ queries run through both the validator and real SQLite to prove they never disagree in an unsafe direction. |
-| Fuzzing | 300 seeded random/mutated queries; anything the validator allows must execute safely. |
+| Automated tests | Run `pnpm test` for the default suite and `pnpm run test:integration` with disposable services for live coverage [E:CLAIM-048]. |
+| Adversarial testing | The repository contains regression cases for both SQL engines. |
+| Differential testing | Selected queries compare validator behavior with SQLite. |
+| Fuzzing | Seeded mutations exercise the parser on a bounded input set. |
 | Live database CI | GitHub Actions spins up PostgreSQL 17 with real roles and runs integration tests. |
-| Performance | Validation adds ~0.3–0.4 ms median (p99 ≈ 2–3 ms) per query [E:CLAIM-022]. |
-| Honesty controls | A **claims ledger** (`docs/CLAIMS.md`) maps every README claim to a test, and a *claims linter* in CI fails the build on unsupported, inflated, maturity or regulatory wording [E:CLAIM-037]. This is unusual and a strong credibility signal. |
+| Performance | The archived validator run measured projection p50 0.394 ms and join p50 0.823 ms. Measure end-to-end latency on the target workload [E:CLAIM-022]. |
+| Evidence | The claims linter checks references and wording. A reviewer must confirm that the cited evidence supports the claim [E:CLAIM-037]. |
 | Supply chain | Exact version pinning, lockfile hash verification, `pnpm audit` in CI. |
 | Threat model | `docs/THREAT_MODEL.md` maps defenses (and non-defenses) to OWASP LLM / MCP Top 10. |
 
@@ -165,7 +165,7 @@ docker/, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 ## 7. Pitch: why use this
 
 **For a client:**
-> "You want an AI analyst on your data, but your security team says no. mcp-secure-db gives them a single, auditable gate: default-deny access, read-only by construction, PII that never leaves the database for unauthorised roles, tenant isolation enforced by PostgreSQL itself, and a tamper-evident log of every query. It's configured with one YAML file and runs as a Docker container next to your database."
+> "Give an AI analyst a narrow set of read-only queries. Review the policy, inspect sample decisions and verify what the gateway recorded before connecting sensitive data."
 
 **For a recruiter / hiring manager — what this project demonstrates:**
 - Applied **AI security** at the exact point the industry is struggling with (agent tool use, prompt injection, MCP).
@@ -192,7 +192,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 - Health/readiness probes, metrics, structured logs, non-root container.
 - Strong automated test suite and CI.
 
-### 8.3 Gaps found in this review (prioritised)
+### 8.3 Historical review and follow-up work
 
 **🔴 Must fix before any production use**
 
@@ -208,7 +208,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | # | Gap | Fix |
 | :-: | :--- | :--- |
 | 5 | ~~Rate limiter is in-memory per process — budgets reset on restart and aren't shared across replicas.~~ | ✅ Fixed: optional Redis store shares limits across replicas and fails closed if Redis is down [E:CLAIM-073] [E:CLAIM-074]. |
-| 6 | Audit log is a local file written synchronously (`appendFileSync`). | 🟠 Partly fixed: audit entries and tool-call traces now export over OpenTelemetry to any collector or SIEM [E:CLAIM-076]; an async local writer and immutable remote storage remain open. |
+| 6 | Audit delivery | File writes are local. OTLP, PostgreSQL and webhook exports are optional. Test outages, retention and recovery [E:CLAIM-076] [E:CLAIM-101]. |
 | 7 | ~~Fixed three-role model (`public_viewer`, `analyst`, `admin`).~~ | ✅ Fixed: custom roles with their own grants, PII access, audit access, rank and rate limits [E:CLAIM-069]. |
 | 8 | ~~No load/soak testing.~~ | ✅ Fixed: k6 load tests against a two-replica stack with published method, results and sizing guidance ([docs/LOAD_TESTING.md](LOAD_TESTING.md)) [E:CLAIM-078]. Next step: profile per-request gateway CPU. |
 | 9 | Secrets come from env vars only. | Support Vault / AWS / GCP secret managers; key rotation for API keys and the audit HMAC key. |
@@ -220,7 +220,7 @@ On a rough scale: *prototype → solid PoC → **pilot with a friendly design pa
 | :-: | :--- | :--- |
 | 11 | Only SQLite and PostgreSQL. Most analytics lives in Snowflake, BigQuery, Redshift, MySQL, Databricks. | Add adapters behind the existing `QueryEngine` interface — biggest commercial unlock. |
 | 12 | ~~Minor doc drift: README §14 said "single serialized SQLite worker" though a 1–8 worker pool exists; Dockerfile's default `CMD` differed from the compose command.~~ | ✅ Fixed — README and Dockerfile now use the CLI entrypoint and describe the worker pool. |
-| 13 | Not published as an npm package or container image; no versioned releases or changelog for users. | 🟠 Package is now publish-ready and smoke-tested in CI [E:CLAIM-071]; release automation to npm and GHCR is planned. |
+| 13 | Distribution | Release automation exists. Confirm the deployed package, image and chart correspond to the reviewed revision [E:CLAIM-071]. |
 | 14 | No admin UI or audit dashboard. | Optional Grafana dashboard JSON for `/metrics`; simple audit viewer. |
 | 15 | `node:sqlite` is still experimental in Node.js. | Fine for demos; recommend PostgreSQL for production. |
 
@@ -253,9 +253,9 @@ Further reading: `README.md` (overview), `docs/REFERENCE.md` (full spec), `docs/
 
 ---
 
-## 10. Recommended next 30 days
+## 10. Next steps for a pilot
 
-1. **Week 1:** ~~Commit work, add `LICENSE` and `SECURITY.md`, fix doc drift~~ (done); push and merge `feat/production-readiness`, tag `v1.0.0`.
-2. **Week 2:** ~~Wire real OAuth with claim → role/tenant mapping and tests~~ (done); verify against one live IdP tenant (e.g. Okta or Entra ID developer tenant) and document its exact settings.
-3. **Week 3:** Redis-backed rate limits; async audit forwarding; custom roles.
-4. **Week 4:** Load test on Postgres, publish npm package + container image, line up an external security review and one design-partner pilot.
+1. Pin a candidate revision and compare it with deployed artifacts.
+2. Test sign-in and approval using the intended identity provider.
+3. Rehearse datastore failures, audit recovery and credential rotation.
+4. Arrange independent review and agree on pilot acceptance criteria.

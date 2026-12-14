@@ -1,5 +1,7 @@
 # mcp-secure-db: full project handoff
 
+> **Historical snapshot.** This document describes a previous revision. Its measurements, release status, estimates and roadmap are historical. For this branch use [the evidence ledger](../docs/CLAIMS.md), the current README and fresh test results.
+
 This document is written for whoever picks the project up next, human or AI model. It explains what the project is, everything done so far, how the code is laid out, the rules the project keeps, what is still open, and the proposed Phase 3 and Phase 4 work. Read it top to bottom once; afterwards use the section headings as a reference.
 
 Last updated: 1 December 2026, right after release v1.0.0.
@@ -8,7 +10,7 @@ Last updated: 1 December 2026, right after release v1.0.0.
 
 ## 0. How to use this document
 
-- **Facts vs. plans.** Sections 1 to 11 describe what exists and is merged on `main`. Sections 13 and 14 (Phases 3 and 4) are **proposed scope**, not yet planned in detail or built. Section 12 lists what is open.
+- **Scope.** The history below predates the current candidate. Validate outstanding roadmap items against [the ledger](CLAIMS.md).
 - **Evidence.** Numbers about the project carry tags such as `[E:CLAIM-048]`. Each tag is a row in [CLAIMS.md](CLAIMS.md) that points to the test, benchmark or file proving it. Never add a number to the docs without a tag (see Section 10).
 - **Two different "phase" numberings exist.** Read Section 2 before you look at old files.
 - **Ground truth is the code.** If this document and the code disagree, the code wins; then fix this document.
@@ -38,7 +40,7 @@ Last updated: 1 December 2026, right after release v1.0.0.
 |---|---|
 | Version | **v1.0.0** released: GitHub release, npm package `mcp-secure-db`, container image on GHCR, Helm chart. |
 | Roadmap | Phase 1 complete. Phase 2 complete. **Phase 3 next.** Phase 4 after that. |
-| Tests | 547 automated tests across 35 files; one POSIX-only test is skipped on Windows [E:CLAIM-048]. |
+| Tests | Run `pnpm test` for the default suite and `pnpm run test:integration` with disposable services for live coverage [E:CLAIM-048]. |
 | Claims ledger | 94 entries (CLAIM-001 to CLAIM-094). |
 | Repository | `github.com/hamza1713/mcp-secure-db` (public), default branch `main`. |
 | Open pull requests | None of ours; release-please opens the next release PR automatically after new conventional commits. |
@@ -138,7 +140,7 @@ docker/, charts/mcp-secure-db/ (Helm), load/ (k6), bench/ (results JSON)
 docs/                      CLAIMS, REFERENCE, THREAT_MODEL, DECISIONS, LOAD_TESTING, OAUTH_IDP_SETUP, RELEASING ...
 ```
 
-Key libraries (all pinned exactly): `mcp-use` 2.12.2 (MCP server, serves requests statelessly), `node-sql-parser` 5.4.0, `libpg-query` 18.2.4, `pg`, `zod` 4, `@redis/client`, OpenTelemetry packages; dev: `vitest`, `tsx`, `typescript`, `@google/genai`, `@anthropic-ai/sdk` 1.14.0 (eval only). Node 22.13 or newer.
+Key libraries (all pinned exactly): `mcp-use` 2.12.2 (MCP server, serves requests statelessly), `node-sql-parser` 5.4.0, `libpg-query` 18.2.4, `pg`, `zod` 4, `@redis/client`, OpenTelemetry packages; dev: `vitest`, `tsx`, `typescript`, `@google/genai`, `@anthropic-ai/sdk` 1.14.0 (eval only). Node 24.12.0 or newer.
 
 ---
 
@@ -225,7 +227,7 @@ See Section 3.2 for the milestone list and claims. Points a newcomer needs:
 - Approver checks: no agent, no `act`; with OAuth the client must be in `approver_clients` and `auth_time` within `max_auth_age_seconds`; API-key and stdio approvers only with `allow_non_oauth_approvers`.
 - Break-glass: `can_break_glass`, reason, capped time to live, one active per person, skips approval rules for that person's direct queries only, audits each query, optional webhook alert.
 - Audit statuses added: `PENDING_APPROVAL`, `APPROVED`, `DENIED_APPROVAL`, `BREAK_GLASS`.
-- Not built (deliberate simplification): the MCP in-chat approval prompt (MRTR `inputRequired` / `requestState`) and a web approval page.
+- The optional OAuth approval page and retry with `approval_id` are implemented. An MCP in-chat prompt remains future work [E:CLAIM-096].
 
 ### M3 PII masking and tokenization [E:CLAIM-090]
 - `pii.transforms` maps `table.column` to `email`, `last4`, `redact` or `tokenize`; roles and agents opt in with `pii_mode: transform` (an agent needs it too).
@@ -296,9 +298,9 @@ python scripts/build-stakeholder-report.py      # rebuilds the stakeholder PDF
 | Item | Notes |
 |---|---|
 | Claude injection eval | Harness ready; needs `ANTHROPIC_API_KEY` in `.env`. Then rerun and add a claim. |
-| Approval UX | In-chat approval prompt (MRTR) and web approval page not built; retry with `approval_id` works today. |
+| Approval UX | The optional OAuth approval page and retry with `approval_id` are implemented. An MCP in-chat prompt remains future work [E:CLAIM-096]. |
 | Tokenized joins | Not supported; masked columns cannot be joined on. |
-| Differencing and MIN/MAX | Group-size thresholds do not stop comparing two similar queries or reading one member's extreme; no noise yet. |
+| Aggregate privacy | Aggregate restrictions, rounding and noise are configurable. Numeric strings can remain unchanged. Repeated queries still pose inference risk [E:CLAIM-098]. |
 | Injection scanner | Heuristic; misses polite requests, non-English text, forged markers. |
 | PostgreSQL masking and group size | Validator-level tests only; add a live PostgreSQL integration test. |
 | Independent security review | Recommended before production use with sensitive data. |

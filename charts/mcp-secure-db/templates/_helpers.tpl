@@ -85,7 +85,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (not (has .Values.rateLimit.store (list "" "memory" "redis"))) }}
 {{- fail "rateLimit.store must be \"\", \"memory\" or \"redis\"." }}
 {{- end }}
-{{- if and .Values.audit.persistence.enabled (include "mcp-secure-db.multiReplica" .) (has "ReadWriteOnce" .Values.audit.persistence.accessModes) (not .Values.audit.persistence.existingClaim) }}
-{{- fail "audit.persistence with a ReadWriteOnce claim cannot be shared by several replicas; use one replica, a ReadWriteMany claim, or export audit events with OpenTelemetry." }}
+{{- if not (has .Values.audit.sink.type (list "local" "postgres" "webhook")) }}
+{{- fail "audit.sink.type must be \"local\", \"postgres\" or \"webhook\"." }}
+{{- end }}
+{{- if and .Values.audit.persistence.enabled (include "mcp-secure-db.multiReplica" .) (has "ReadWriteOnce" .Values.audit.persistence.accessModes) }}
+{{- fail "audit.persistence with a ReadWriteOnce claim cannot be shared by several replicas. Use one replica or disable this PVC and configure remote delivery in policy." }}
 {{- end }}
 {{- end }}

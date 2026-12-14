@@ -113,7 +113,9 @@ describe("Live PostgreSQL Integration Suite (Container Verified)", () => {
     try {
       await expect(
         timeoutEngine.executeRawForTest(
-          "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r) SELECT * FROM r",
+          // Aggregate on the server so the driver cannot buffer unbounded rows
+          // or hit its read timeout before receiving SQLSTATE 57014.
+          "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r) SELECT count(*) FROM r",
           "analyst",
           "live-cte-timeout"
         )

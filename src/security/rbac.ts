@@ -249,11 +249,12 @@ export function isDemoTokensEnabled(override?: boolean): boolean {
   return process.env.MCP_SECURE_DB_ALLOW_DEMO_TOKENS === "true";
 }
 
-export function isArgTokenEnabled(): boolean {
-  if (process.env.NODE_ENV === "production") {
-    return process.env.MCP_SECURE_DB_ALLOW_ARG_TOKEN === "true";
-  }
-  return process.env.MCP_SECURE_DB_ALLOW_ARG_TOKEN !== "false";
+export function isArgTokenEnabled(options?: { oauthEnabled?: boolean }): boolean {
+  if (process.env.MCP_SECURE_DB_ALLOW_ARG_TOKEN === "true") return true;
+  if (process.env.MCP_SECURE_DB_ALLOW_ARG_TOKEN === "false") return false;
+  if (process.env.NODE_ENV === "production") return false;
+  if (options?.oauthEnabled) return false;
+  return true;
 }
 
 export interface RBACManagerOptions {

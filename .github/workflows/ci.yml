@@ -15,7 +15,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.34.10
 
       - name: Setup Node.js 24 (required for node:sqlite setAuthorizer and enableDefensive)
         uses: actions/setup-node@v4
@@ -86,7 +86,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.34.10
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -103,6 +103,7 @@ jobs:
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/01-schema.sql
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/02-roles.sql
           PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/03-rls.sql
+          PGPASSWORD=postgres_test_pw psql -h localhost -U postgres -d mcp_analytics -v ON_ERROR_STOP=1 -f docker/postgres/init/04-audit.sql
 
       - name: Start Keycloak with the test realm (live OAuth tests)
         run: |
@@ -151,6 +152,11 @@ jobs:
             echo "expected the chart to refuse 3 replicas with memory rate limits"; exit 1
           fi
           grep -q "rateLimit.store=redis" err.txt
+          if helm template t charts/mcp-secure-db --set replicaCount=3 --set rateLimit.store=redis \
+            --set audit.persistence.enabled=true --set audit.sink.type=postgres > /dev/null 2>err.txt; then
+            echo "expected the chart to reject a shared ReadWriteOnce audit claim"; exit 1
+          fi
+          grep -q "ReadWriteOnce" err.txt
 
       - name: Build the gateway image
         run: docker build -t mcp-secure-db:ci .
@@ -204,7 +210,7 @@ jobs:
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.34.10
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

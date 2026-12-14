@@ -245,7 +245,8 @@ export function compileTemplateSql(
 }
 
 export function buildTemplateZodSchema(
-  declaredParams: Record<string, TemplateParameterPolicy>
+  declaredParams: Record<string, TemplateParameterPolicy>,
+  options: { includeArgToken?: boolean } = {}
 ): z.ZodObject<Record<string, z.ZodTypeAny>> {
   const shape: Record<string, z.ZodTypeAny> = {};
 
@@ -287,13 +288,15 @@ export function buildTemplateZodSchema(
     shape[name] = field;
   }
 
-  // Optional local-testing token parameter (ignored in NODE_ENV=production)
-  shape.token = z
-    .string()
-    .optional()
-    .describe(
-      "Optional authentication token for local testing (disabled in NODE_ENV=production)"
-    );
+  // Optional local-testing token parameter (omitted when OAuth is active or NODE_ENV=production)
+  if (options.includeArgToken !== false) {
+    shape.token = z
+      .string()
+      .optional()
+      .describe(
+        "Optional authentication token for local testing (disabled in NODE_ENV=production)"
+      );
+  }
 
   // Retry handle for queries held by an approval rule (ignored otherwise).
   if (!Object.hasOwn(shape, "approval_id")) {

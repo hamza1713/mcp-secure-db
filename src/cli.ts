@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import dotenv from "dotenv";
 dotenv.config({ quiet: true });
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { parseArgs } from "node:util";
 import { AuthenticatedRole, validateTenantId } from "./security/rbac.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
 import { verifyAuditLogChain, verifyAuditLogFile } from "./database/audit.js";
-import { createSecureMcpServer } from "./index.js";
+import { generatePostgresRoleProvisioningSql } from "./database/pg-role-provisioner.js";
+import { DEFAULT_TABLE_METADATA } from "./database/seed.js";
+import { createSecureMcpServer } from "./server.js";
 import { VERSION } from "./version.js";
 import { claimProcessShutdown, installGracefulShutdown } from "./lifecycle/shutdown.js";
 
@@ -33,6 +36,8 @@ Options:
   --stdio-tenant <id>        Optional local tenantId paired with --stdio-role in stdio mode
   --validate-policy          Validate policy file, live schema introspection, and all templates, then exit
   --offline                  With --validate-policy, validate policy schema and templates without connecting to PostgreSQL
+  --provision-pg-roles       Draft PostgreSQL role grants from policy and demo metadata for review
+  --out <path>               Write --provision-pg-roles DDL to a file instead of stdout
   --verify-audit [path]      Cryptographically verify SHA-256 / HMAC-SHA256 hash chain of an audit JSONL file, then exit
   --audit-path <path>        Explicit audit JSONL path for --verify-audit (defaults to $MCP_SECURE_DB_AUDIT_PATH or ./data/audit.jsonl)
   --include-rotated          With --verify-audit, also verify every retained rotated segment and the links between them
@@ -66,6 +71,8 @@ async function main(): Promise<void> {
       "stdio-role": { type: "string" },
       "stdio-tenant": { type: "string" },
       "validate-policy": { type: "boolean", default: false },
+      "provision-pg-roles": { type: "boolean", default: false },
+      out: { type: "string" },
       "verify-audit": { type: "boolean", default: false },
       "audit-path": { type: "string" },
       "include-rotated": { type: "boolean", default: false },
@@ -156,6 +163,26 @@ async function main(): Promise<void> {
     values.config ?? process.env.MCP_SECURE_DB_POLICY_PATH?.trim();
 
   const policy = configPath ? loadPolicyFromFile(configPath) : undefined;
+
+  if (values["provision-pg-roles"]) {
+    if (!policy) {
+      process.stderr.write(
+        "[mcp-secure-db] --provision-pg-roles requires --config <path> or MCP_SECURE_DB_POLICY_PATH.\n"
+      );
+      process.exit(1);
+    }
+    const ddl = generatePostgresRoleProvisioningSql(policy, {
+      tableMetadata: DEFAULT_TABLE_METADATA,
+    });
+    if (values.out) {
+      const outPath = path.resolve(values.out);
+      fs.writeFileSync(outPath, ddl + "\n", "utf8");
+      process.stderr.write(`[mcp-secure-db] Wrote PostgreSQL provisioning DDL to '${outPath}'.\n`);
+    } else {
+      process.stdout.write(ddl + "\n");
+    }
+    process.exit(0);
+  }
 
   if (stdioRole) {
     const knownRoles = policy ? Object.keys(policy.roles) : BUILTIN_STDIO_ROLES;
@@ -287,12 +314,14 @@ async function main(): Promise<void> {
           2
         ) + "\n"
       );
+      await instance.closeResources();
       await instance.engine.close();
       process.exit(0);
     } catch (err: any) {
       process.stderr.write(
         `[mcp-secure-db] Policy validation FAILED: ${err.message}\n`
       );
+      await instance.closeResources().catch(() => {});
       await instance.engine.close().catch(() => {});
       process.exit(1);
     }
@@ -345,8 +374,8 @@ async function main(): Promise<void> {
       ...(transport === "http"
         ? [{ name: "close server", run: () => instance.server.close() }]
         : []),
+      { name: "flush audit and close stores", run: () => instance.closeResources() },
       { name: "close engine", run: () => instance.engine.close() },
-      { name: "close rate-limit store", run: () => instance.closeResources() },
     ],
   });
 
@@ -438,12 +467,22 @@ async function main(): Promise<void> {
       }
     }
 
+    await instance.closeResources();
     await instance.engine.close();
     process.exit(0);
   }
 
   // HTTP transport mode
-  const port = Number(values.port ?? process.env.PORT ?? 8000);
+  const rawPort = values.port ?? process.env.PORT ?? "8000";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    process.stderr.write(
+      `[mcp-secure-db] Invalid port '${rawPort}'. Expected an integer between 0 and 65535.\n`
+    );
+    await instance.engine.close().catch(() => {});
+    await instance.closeResources().catch(() => {});
+    process.exit(1);
+  }
   const host = values.host ?? process.env.HOST ?? "127.0.0.1";
   process.stderr.write(
     `[mcp-secure-db] starting HTTP server on http://${host}:${port}/mcp (engine=${instance.policy.engine.type}, policy=${instance.policy.mode}, templates=${instance.policy.templates.length}, auth=${oauthEnvSet ? "oauth-jwt" : "api-keys"})\n`

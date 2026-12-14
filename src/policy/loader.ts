@@ -3,6 +3,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { BuiltinRole, ColumnMetadata, TableMetadata, UserRole } from "../types.js";
 import { grantKeyFor } from "../security/identity.js";
+import { parseObjectName, parseTransformKey } from "../security/object-names.js";
 import {
   COMPANY_ROLE_ALLOWED_TABLES,
   DEFAULT_ROLE_ALLOWED_TABLES,
@@ -34,6 +35,7 @@ export interface IntrospectedColumn {
 
 export interface IntrospectedTable {
   name: string;
+  schema?: string;
   rowCount: number;
   columns: IntrospectedColumn[];
   description?: string;
@@ -278,6 +280,48 @@ export interface ResolvedApprovals {
   approverClients: readonly string[];
   maxAuthAgeSeconds: number;
   allowNonOauthApprovers: boolean;
+  notifyOnPending: boolean;
+  publicBaseUrl?: string;
+  magicLinkTtlSeconds: number;
+}
+
+export type ResolvedAuditSink =
+  | {
+      type: "postgres";
+      schema: string;
+      table: string;
+      batchSize: number;
+      flushIntervalMs: number;
+      maxQueueSize: number;
+    }
+  | {
+      type: "webhook";
+      urlEnv: string;
+      hmacSecretEnv: string;
+      batchSize: number;
+      flushIntervalMs: number;
+      maxQueueSize: number;
+      timeoutMs: number;
+    };
+
+export interface ResolvedAuditPolicy {
+  localJsonl: {
+    enabled: boolean;
+    path?: string;
+  };
+  sinks: readonly ResolvedAuditSink[];
+  failClosed: boolean;
+}
+
+export interface ResolvedAggregatesPolicy {
+  minGroupSize: number;
+  allowMinMax: boolean;
+  noiseMode: "none" | "rounding" | "laplace";
+  countRoundingStep: number;
+  epsilon: number;
+  privacyBudgetPerHour?: number;
+  tables: Record<string, string>;
+  allowedFilterColumns: Record<string, readonly string[]>;
 }
 
 export interface ResolvedBreakGlass {
@@ -293,6 +337,14 @@ export const DISABLED_APPROVALS: ResolvedApprovals = Object.freeze({
   approverClients: Object.freeze([] as string[]),
   maxAuthAgeSeconds: 600,
   allowNonOauthApprovers: false,
+  notifyOnPending: false,
+  magicLinkTtlSeconds: 900,
+});
+
+export const DEFAULT_AUDIT_POLICY: ResolvedAuditPolicy = Object.freeze({
+  localJsonl: Object.freeze({ enabled: true }),
+  sinks: Object.freeze([]) as readonly ResolvedAuditSink[],
+  failClosed: false,
 });
 
 export const DISABLED_BREAK_GLASS: ResolvedBreakGlass = Object.freeze({
@@ -354,8 +406,10 @@ export interface ResolvedPolicy {
   aggregateOnlyRoles: string[];
   /** Scanning of returned data for prompt injection, and boundary markers. */
   injectionScan: { mode: "off" | "flag" | "redact" | "block"; boundaryMarkers: boolean };
-  /** Minimum group size settings (null when the policy has none). */
-  aggregates: { minGroupSize: number; tables: Record<string, string> } | null;
+  /** Minimum group size and aggregate privacy settings (null when the policy has none). */
+  aggregates: ResolvedAggregatesPolicy | null;
+  /** Durable audit sink and local JSONL settings. */
+  audit: ResolvedAuditPolicy;
   /** Roles with `bypass_tenant_requirement: true`. */
   tenantBypassRoles: string[];
   rateLimits: Record<UserRole, RateLimitTierConfig>;
@@ -458,7 +512,8 @@ function resolveTransforms(
 ): Record<string, Record<string, PiiTransformKind>> {
   const out: Record<string, Record<string, PiiTransformKind>> = {};
   for (const [key, kind] of Object.entries(raw)) {
-    const [table, column] = key.toLowerCase().split(".");
+    const { table, column } = parseTransformKey(key);
+    if (!table || !column) continue;
     (out[table] ??= {})[column] = kind;
   }
   return out;
@@ -494,6 +549,41 @@ function resolveApprovals(doc: PolicyFile): ResolvedApprovals {
     approverClients: [...(a?.approver_clients ?? [])],
     maxAuthAgeSeconds: a?.max_auth_age_seconds ?? 600,
     allowNonOauthApprovers: a?.allow_non_oauth_approvers ?? false,
+    notifyOnPending: a?.notify_on_pending ?? true,
+    ...(a?.public_base_url ? { publicBaseUrl: a.public_base_url.replace(/\/+$/, "") } : {}),
+    magicLinkTtlSeconds: a?.magic_link_ttl_seconds ?? 900,
+  };
+}
+
+function resolveAuditPolicy(doc: PolicyFile): ResolvedAuditPolicy {
+  const a = doc.audit;
+  if (!a) return DEFAULT_AUDIT_POLICY;
+  return {
+    localJsonl: {
+      enabled: a.local_jsonl.enabled,
+      ...(a.local_jsonl.path ? { path: a.local_jsonl.path } : {}),
+    },
+    sinks: a.sinks.map((s) =>
+      s.type === "postgres"
+        ? {
+            type: "postgres",
+            schema: s.schema.toLowerCase(),
+            table: s.table.toLowerCase(),
+            batchSize: s.batch_size,
+            flushIntervalMs: s.flush_interval_ms,
+            maxQueueSize: s.max_queue_size,
+          }
+        : {
+            type: "webhook",
+            urlEnv: s.url_env,
+            hmacSecretEnv: s.hmac_secret_env,
+            batchSize: s.batch_size,
+            flushIntervalMs: s.flush_interval_ms,
+            maxQueueSize: s.max_queue_size,
+            timeoutMs: s.timeout_ms,
+          }
+    ),
+    failClosed: a.fail_closed,
   };
 }
 
@@ -634,11 +724,27 @@ export function resolvePolicyObject(
     aggregates: doc.aggregates
       ? {
           minGroupSize: doc.aggregates.min_group_size,
+          allowMinMax: doc.aggregates.allow_min_max,
+          noiseMode: doc.aggregates.noise_mode,
+          countRoundingStep: doc.aggregates.count_rounding_step,
+          epsilon: doc.aggregates.epsilon,
+          ...(doc.aggregates.privacy_budget_per_hour !== undefined
+            ? { privacyBudgetPerHour: doc.aggregates.privacy_budget_per_hour }
+            : {}),
           tables: Object.fromEntries(
             Object.entries(doc.aggregates.tables).map(([t, v]) => [t.toLowerCase(), v.entity_key.toLowerCase()])
           ),
+          allowedFilterColumns: Object.fromEntries(
+            Object.entries(doc.aggregates.tables)
+              .filter(([, v]) => Array.isArray(v.allowed_filter_columns))
+              .map(([t, v]) => [
+                t.toLowerCase(),
+                dedupeLower(v.allowed_filter_columns ?? []),
+              ])
+          ),
         }
       : null,
+    audit: resolveAuditPolicy(doc),
     tenantBypassRoles: rolesWhere(grantPolicies, (r) => r.bypassTenantRequirement),
     rateLimits: tiersByRole(grantPolicies, (role) => role.rateLimit),
     validationRateLimits: tiersByRole(grantPolicies, (role) => role.validationRateLimit),
@@ -756,6 +862,7 @@ export function buildDefaultDemoPolicy(
     piiTransformRoles: [],
     aggregateOnlyRoles: [],
     aggregates: null,
+    audit: DEFAULT_AUDIT_POLICY,
     injectionScan: { mode: "flag", boundaryMarkers: true },
     tenantBypassRoles: [],
     rateLimits: tiersByRole(demoRoles, (r) => r.rateLimit),
@@ -784,31 +891,77 @@ export function classifyTableMetadataWithPolicy(
   tableMetadata: Record<string, TableMetadata>;
   piiColumnsByTable: Record<string, Set<string>>;
   allPiiColumns: Set<string>;
+  ambiguousTables: Set<string>;
 } {
-  const nonAdminTables = new Set<string>([
-    ...policy.roleAllowedTables.public_viewer,
-    ...policy.roleAllowedTables.analyst,
-  ]);
-  const allConfiguredTables = new Set<string>([
-    ...nonAdminTables,
-    ...policy.roleAllowedTables.admin,
-  ]);
+  const nonAdminTables = new Set<string>();
+  const allConfiguredTables = new Set<string>();
+  for (const [roleKey, tables] of Object.entries(policy.roleAllowedTables)) {
+    if (roleKey === "unauthenticated") continue;
+    for (const tbl of tables) {
+      allConfiguredTables.add(tbl);
+      if (roleKey !== "admin") {
+        nonAdminTables.add(tbl);
+      }
+    }
+  }
 
+  // Count how many schemas define each unqualified table name in the database.
+  const schemaCountByUnqualified = new Map<string, Set<string>>();
+  for (const rawTable of introspectedTables) {
+    const parsed = parseObjectName(rawTable.name);
+    const schema = rawTable.schema?.toLowerCase() ?? parsed.schema;
+    if (!schema) continue;
+    let schemas = schemaCountByUnqualified.get(parsed.table);
+    if (!schemas) {
+      schemas = new Set<string>();
+      schemaCountByUnqualified.set(parsed.table, schemas);
+    }
+    schemas.add(schema);
+  }
+  const ambiguousTables = new Set<string>();
+  for (const [tbl, schemas] of schemaCountByUnqualified.entries()) {
+    if (schemas.size > 1) ambiguousTables.add(tbl);
+  }
+
+  const defaultSchema = policy.engine.allowedSchemas[0]?.toLowerCase() ?? "public";
   const tableMetadata: Record<string, TableMetadata> = {};
   const piiColumnsByTable: Record<string, Set<string>> = {};
   const allPiiColumns = new Set<string>();
 
   for (const rawTable of introspectedTables) {
-    const lowerTable = rawTable.name.toLowerCase();
-    // Strict default-deny: ignore any table not explicitly granted to at least one role
-    if (allConfiguredTables.size > 0 && !allConfiguredTables.has(lowerTable)) {
+    const parsed = parseObjectName(rawTable.name);
+    const schema = (rawTable.schema ?? parsed.schema)?.toLowerCase();
+    const unqualified = parsed.table;
+    const qualified = schema ? `${schema}.${unqualified}` : unqualified;
+
+    // Resolve the canonical catalog key matching policy declarations.
+    // Prefer explicit `schema.table` if configured; fall back to unqualified
+    // only when that table name is unambiguous across allowed schemas.
+    let canonicalKey: string | null = null;
+    if (allConfiguredTables.size === 0) {
+      canonicalKey = ambiguousTables.has(unqualified) ? qualified : unqualified;
+    } else if (allConfiguredTables.has(qualified)) {
+      canonicalKey = qualified;
+    } else if (
+      allConfiguredTables.has(unqualified) &&
+      !ambiguousTables.has(unqualified) &&
+      (!schema || schema === defaultSchema || (schemaCountByUnqualified.get(unqualified)?.size ?? 0) === 1)
+    ) {
+      canonicalKey = unqualified;
+    }
+
+    if (!canonicalKey) {
       continue;
     }
 
     const explicitForTable =
-      policy.pii.explicitColumnsByTable[lowerTable] ?? new Set<string>();
+      policy.pii.explicitColumnsByTable[canonicalKey] ??
+      (canonicalKey !== unqualified ? policy.pii.explicitColumnsByTable[unqualified] : undefined) ??
+      new Set<string>();
     const tablePiiSet = new Set<string>(explicitForTable);
-    const seedTable = policy.seedTableMetadata[lowerTable];
+    const seedTable =
+      policy.seedTableMetadata[canonicalKey] ??
+      (canonicalKey !== unqualified ? policy.seedTableMetadata[unqualified] : undefined);
     const seedColsByName = new Map(
       (seedTable?.columns ?? []).map((c) => [c.name.toLowerCase(), c])
     );
@@ -842,16 +995,16 @@ export function classifyTableMetadataWithPolicy(
     });
 
     if (tablePiiSet.size > 0) {
-      piiColumnsByTable[lowerTable] = tablePiiSet;
+      piiColumnsByTable[canonicalKey] = tablePiiSet;
     }
 
-    tableMetadata[lowerTable] = {
-      name: lowerTable,
+    tableMetadata[canonicalKey] = {
+      name: canonicalKey,
       description:
         rawTable.description ??
         seedTable?.description ??
-        `Authorized ${policy.engine.type} relation '${lowerTable}'`,
-      adminOnly: !nonAdminTables.has(lowerTable),
+        `Authorized ${policy.engine.type} relation '${canonicalKey}'`,
+      adminOnly: !nonAdminTables.has(canonicalKey),
       rowCount: rawTable.rowCount,
       columns,
     };
@@ -861,5 +1014,6 @@ export function classifyTableMetadataWithPolicy(
     tableMetadata,
     piiColumnsByTable,
     allPiiColumns,
+    ambiguousTables,
   };
 }

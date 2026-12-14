@@ -1,9 +1,14 @@
 import { loadModule, parseSync, scanSync } from "libpg-query";
 import {
   AGGREGATE_ONLY_ERROR_PREFIX,
-  ALLOWED_GROUP_AGGREGATES,
   GROUP_SIZE_COLUMN,
+  isAllowedGroupAggregate,
 } from "./group-size.js";
+import {
+  ObjectResolutionIndex,
+  buildObjectResolutionIndex,
+  resolveSqlObjectReference,
+} from "./object-names.js";
 import { TableMetadata, UserRole, ValidationResult, TransformedOutput } from "../types.js";
 import { DEFAULT_TABLE_METADATA } from "../database/seed.js";
 import {
@@ -129,6 +134,12 @@ export interface PostgresAstValidatorOptions {
   aggregateOnlyRoles?: readonly string[];
   /** Protected table -> entity key column (lowercase). */
   groupProtectedTables?: Record<string, string>;
+  /** Allow MIN()/MAX() on protected tables for aggregate_only roles. Default false. */
+  allowMinMax?: boolean;
+  /** Protected table -> allowlisted filter column names (lowercase). */
+  allowedAggregateFilterColumns?: Record<string, readonly string[]>;
+  /** Unqualified table names that collide across multiple allowed schemas. */
+  ambiguousTables?: Iterable<string>;
 }
 
 interface PgValidationState {
@@ -203,10 +214,33 @@ export class PostgresAstValidator {
     this.piiTransforms = options.piiTransforms ?? {};
     this.aggregateOnlyRoles = new Set(options.aggregateOnlyRoles ?? []);
     this.groupProtectedTables = options.groupProtectedTables ?? {};
+    this.allowMinMax = options.allowMinMax ?? false;
+    this.allowedAggregateFilterColumns = Object.fromEntries(
+      Object.entries(options.allowedAggregateFilterColumns ?? {}).map(([t, cols]) => [
+        t.toLowerCase(),
+        new Set(cols.map((c) => c.toLowerCase())),
+      ])
+    );
+    this.objectIndex = buildObjectResolutionIndex(
+      [...Object.keys(this.tableMetadata), ...this.extraAllowedViews],
+      options.allowedSchemas?.[0] ?? "public",
+      options.ambiguousTables ?? []
+    );
   }
 
   private readonly aggregateOnlyRoles: ReadonlySet<string>;
   private readonly groupProtectedTables: Record<string, string>;
+  private readonly allowMinMax: boolean;
+  private readonly allowedAggregateFilterColumns: Record<string, ReadonlySet<string>>;
+  private readonly objectIndex: ObjectResolutionIndex;
+
+  /** Resolves a PostgreSQL RangeVar `(schemaname, relname)` to its canonical catalog key. */
+  private resolveRangeVarKey(rv: any): string {
+    const schema = rv?.schemaname ? String(rv.schemaname).toLowerCase() : undefined;
+    const relName = String(rv?.relname || "").toLowerCase();
+    const resolved = resolveSqlObjectReference(schema, relName, this.objectIndex);
+    return resolved.ok ? resolved.canonical : schema ? `${schema}.${relName}` : relName;
+  }
 
   /** True when every column reference sits inside an allowed, non-window aggregate. */
   private onlyAggregatedPg(node: any): boolean {
@@ -218,7 +252,7 @@ export class PostgresAstValidator {
       if (fc.over) return false;
       const parts = Array.isArray(fc.funcname) ? fc.funcname : [];
       const name = String(parts[parts.length - 1]?.String?.sval ?? "").toLowerCase();
-      if (ALLOWED_GROUP_AGGREGATES.has(name)) return true;
+      if (isAllowedGroupAggregate(name, this.allowMinMax)) return true;
       return this.onlyAggregatedPg(fc.args) && !fc.agg_star;
     }
     return Object.values(node).every((v) => this.onlyAggregatedPg(v));
@@ -231,7 +265,7 @@ export class PostgresAstValidator {
       for (const n of node) this.collectRangeVars(n, out);
       return out;
     }
-    if (node.RangeVar) out.push(String(node.RangeVar.relname || "").toLowerCase());
+    if (node.RangeVar) out.push(this.resolveRangeVarKey(node.RangeVar));
     for (const v of Object.values(node)) {
       if (v && typeof v === "object") this.collectRangeVars(v, out);
     }
@@ -248,13 +282,72 @@ export class PostgresAstValidator {
       }
       return undefined;
     }
-    if (from.RangeVar && String(from.RangeVar.relname || "").toLowerCase() === table) {
+    if (from.RangeVar && this.resolveRangeVarKey(from.RangeVar) === table) {
       return String(from.RangeVar.alias?.aliasname || from.RangeVar.relname);
     }
     if (from.JoinExpr) {
       return this.findRawAlias(from.JoinExpr.larg, table) ?? this.findRawAlias(from.JoinExpr.rarg, table);
     }
     return undefined;
+  }
+
+  /**
+   * Walks PostgreSQL WHERE/HAVING/JoinExpr quals to enforce
+   * `allowed_filter_columns` on a protected table when configured.
+   */
+  private checkAggregateFilterColumnsPg(
+    node: any,
+    protectedTable: string,
+    protectedAlias: string,
+    allowedCols: ReadonlySet<string>,
+    totalFromCount: number,
+    refuse: (why: string) => never
+  ): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const n of node) {
+        this.checkAggregateFilterColumnsPg(n, protectedTable, protectedAlias, allowedCols, totalFromCount, refuse);
+      }
+      return;
+    }
+    if (node.ColumnRef && Array.isArray(node.ColumnRef.fields)) {
+      const parts = node.ColumnRef.fields
+        .map((f: any) => f?.String?.sval)
+        .filter((s: unknown): s is string => typeof s === "string");
+      if (parts.length > 0) {
+        const col = parts[parts.length - 1].toLowerCase();
+        const qual = parts.length >= 2 ? parts[parts.length - 2].toLowerCase() : "";
+        const targetsProtected =
+          qual === protectedAlias.toLowerCase() ||
+          qual === protectedTable.toLowerCase() ||
+          (!qual && totalFromCount === 1);
+        if (targetsProtected && !allowedCols.has(col)) {
+          refuse(
+            `filter on column '${col}' is not permitted; allowed filter columns: ${[...allowedCols].join(", ") || "(none)"}.`
+          );
+        }
+      }
+      return;
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") {
+        this.checkAggregateFilterColumnsPg(v, protectedTable, protectedAlias, allowedCols, totalFromCount, refuse);
+      }
+    }
+  }
+
+  private collectJoinQualsPg(from: any, out: any[] = []): any[] {
+    if (!from || typeof from !== "object") return out;
+    if (Array.isArray(from)) {
+      for (const f of from) this.collectJoinQualsPg(f, out);
+      return out;
+    }
+    if (from.JoinExpr) {
+      if (from.JoinExpr.quals) out.push(from.JoinExpr.quals);
+      this.collectJoinQualsPg(from.JoinExpr.larg, out);
+      this.collectJoinQualsPg(from.JoinExpr.rarg, out);
+    }
+    return out;
   }
 
   /**
@@ -269,7 +362,7 @@ export class PostgresAstValidator {
     sql: string,
     selectStmt: any,
     state: PgValidationState
-  ): { sql: string; column: string } | undefined {
+  ): { sql: string; column: string; groupByColumns: string[] } | undefined {
     if (!this.aggregateOnlyRoles.has(state.role)) return undefined;
     const used = [...state.tablesAccessed].filter((t) => this.groupProtectedTables[t]);
     if (used.length === 0) return undefined;
@@ -282,7 +375,8 @@ export class PostgresAstValidator {
     const cteNames = new Set<string>(
       (selectStmt.withClause?.ctes ?? []).map((c: any) => String(c?.CommonTableExpr?.ctename || "").toLowerCase())
     );
-    const topLevel = this.collectRelations(selectStmt.fromClause, cteNames).filter(
+    const allTopRelations = this.collectRelations(selectStmt.fromClause, cteNames);
+    const topLevel = allTopRelations.filter(
       (r) => r.table && this.groupProtectedTables[r.table]
     );
     const everywhere = this.collectRangeVars(selectStmt).filter((t) => this.groupProtectedTables[t]);
@@ -297,22 +391,62 @@ export class PostgresAstValidator {
         JSON.stringify(this.stripPgLocations(g))
       )
     );
+    const groupByColumns: string[] = [];
     for (const t of targets) {
       const rt = t?.ResTarget;
       if (typeof rt?.name === "string" && rt.name.toLowerCase() === GROUP_SIZE_COLUMN) {
         refuse(`'${GROUP_SIZE_COLUMN}' is a reserved output name.`);
       }
       if (!rt?.val || this.isDirectStarColumnRef(rt.val)) refuse("SELECT * is not allowed.");
-      if (groupKeys.has(JSON.stringify(this.stripPgLocations(rt.val)))) continue;
+      if (groupKeys.has(JSON.stringify(this.stripPgLocations(rt.val)))) {
+        const parts = Array.isArray(rt.val?.ColumnRef?.fields)
+          ? rt.val.ColumnRef.fields
+              .map((f: any) => f?.String?.sval)
+              .filter((s: unknown): s is string => typeof s === "string")
+          : [];
+        const outName =
+          typeof rt.name === "string" && rt.name
+            ? rt.name.toLowerCase()
+            : parts.length > 0
+              ? parts[parts.length - 1].toLowerCase()
+              : "";
+        if (outName) groupByColumns.push(outName);
+        continue;
+      }
       if (!this.onlyAggregatedPg(rt.val)) {
+        const allowedList = this.allowMinMax
+          ? "COUNT, SUM, AVG, MIN, MAX"
+          : "COUNT, SUM, AVG (MIN/MAX require aggregates.allow_min_max: true)";
         refuse(
-          "return only GROUP BY columns and aggregates (COUNT, SUM, AVG, MIN, MAX); row-level values, window functions and value-collecting aggregates are not allowed."
+          `return only GROUP BY columns and aggregates (${allowedList}); row-level values, window functions and value-collecting aggregates are not allowed.`
         );
       }
     }
 
     const table = topLevel[0].table!;
     const alias = this.findRawAlias(selectStmt.fromClause, table) ?? table;
+    const allowedFilters = this.allowedAggregateFilterColumns[table];
+    if (allowedFilters) {
+      this.checkAggregateFilterColumnsPg(
+        selectStmt.whereClause,
+        table,
+        alias,
+        allowedFilters,
+        allTopRelations.length,
+        refuse
+      );
+      this.checkAggregateFilterColumnsPg(
+        selectStmt.havingClause,
+        table,
+        alias,
+        allowedFilters,
+        allTopRelations.length,
+        refuse
+      );
+      for (const qNode of this.collectJoinQualsPg(selectStmt.fromClause)) {
+        this.checkAggregateFilterColumnsPg(qNode, table, alias, allowedFilters, allTopRelations.length, refuse);
+      }
+    }
     const q = (id: string) => `"${id.replace(/"/g, '""')}"`;
     const insertion = `, COUNT(DISTINCT ${q(alias)}.${q(this.groupProtectedTables[table])}) AS ${GROUP_SIZE_COLUMN} `;
 
@@ -348,7 +482,7 @@ export class PostgresAstValidator {
       JSON.stringify(this.stripPgLocations({ ...reparsed, targetList: newTargets.slice(0, -1) })) ===
         JSON.stringify(this.stripPgLocations(selectStmt));
     if (!sameOtherwise) refuse("could not add the group-size check safely.");
-    return { sql: rewritten, column: GROUP_SIZE_COLUMN };
+    return { sql: rewritten, column: GROUP_SIZE_COLUMN, groupByColumns };
   }
 
   private readonly piiTransformRoles: ReadonlySet<string>;
@@ -367,8 +501,9 @@ export class PostgresAstValidator {
     }
     if (from.RangeVar) {
       const rel = String(from.RangeVar.relname || "").toLowerCase();
+      const canonical = activeCtes.has(rel) && !from.RangeVar.schemaname ? undefined : this.resolveRangeVarKey(from.RangeVar);
       const alias = String(from.RangeVar.alias?.aliasname || rel).toLowerCase();
-      out.push({ alias, table: activeCtes.has(rel) ? undefined : rel });
+      out.push({ alias, table: canonical });
     } else if (from.JoinExpr) {
       this.collectRelations(from.JoinExpr.larg, activeCtes, out);
       this.collectRelations(from.JoinExpr.rarg, activeCtes, out);
@@ -399,7 +534,7 @@ export class PostgresAstValidator {
     const relations = this.collectRelations(selectStmt.fromClause, activeCtes);
     let candidates: string[];
     if (qualifier) {
-      const rel = relations.find((r) => r.alias === qualifier);
+      const rel = relations.find((r) => r.alias === qualifier || r.table === qualifier);
       if (!rel?.table) return false;
       candidates = [rel.table];
     } else {
@@ -615,7 +750,7 @@ export class PostgresAstValidator {
       transformed: [],
     };
 
-    let grouped: { sql: string; column: string } | undefined;
+    let grouped: { sql: string; column: string; groupByColumns: string[] } | undefined;
     try {
       this.checkAstDepth(selectStmt, 0);
       this.validateSelectStmt(selectStmt, state, new Set<string>(), 0);
@@ -657,10 +792,18 @@ export class PostgresAstValidator {
       functionsUsed: [...state.functionsUsed],
       limitInjected: limitApplied,
       ...(state.transformed.length > 0
-        ? { transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o) }
+        ? {
+            transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o),
+            transformedPositions: state.transformed.map((o) => o.position),
+          }
         : {}),
       orderedOutput: Array.isArray(selectStmt.sortClause) && selectStmt.sortClause.length > 0,
-      ...(grouped ? { groupSizeColumn: grouped.column } : {}),
+      ...(grouped
+        ? {
+            groupSizeColumn: grouped.column,
+            ...(grouped.groupByColumns.length > 0 ? { groupByColumns: grouped.groupByColumns } : {}),
+          }
+        : {}),
     };
   }
 
@@ -890,6 +1033,17 @@ export class PostgresAstValidator {
         );
       }
     }
+    const localRelations = this.collectRelations(selectStmt.fromClause, activeCtes);
+    const localWholeRowRefs = new Set<string>();
+    if (!roleHasPiiAccess(state.role, this.piiAccessRoles)) {
+      for (const rel of localRelations) {
+        if (!rel.table) continue;
+        const relMeta = this.tableMetadata[rel.table];
+        if (relMeta && !relMeta.columns.some((c) => c.name.toLowerCase() === rel.alias)) {
+          localWholeRowRefs.add(rel.alias);
+        }
+      }
+    }
 
     // 4. DISTINCT / DISTINCT ON clause
     if (Array.isArray(selectStmt.distinctClause)) {
@@ -925,7 +1079,8 @@ export class PostgresAstValidator {
             state,
             activeCtes,
             localBaseTables,
-            nestingLevel
+            nestingLevel,
+            localWholeRowRefs
           );
         }
       }
@@ -1072,32 +1227,39 @@ export class PostgresAstValidator {
       }
 
       const relName = String(rv.relname || "").toLowerCase();
+      const schemaName = rv.schemaname ? String(rv.schemaname).toLowerCase() : undefined;
       if (!relName) {
         throw new Error("Invalid empty table reference in FROM clause.");
       }
 
-      if (!activeCtes.has(relName)) {
+      if (schemaName || !activeCtes.has(relName)) {
         if (FORBIDDEN_PG_TABLES.has(relName) || relName.startsWith("pg_")) {
           throw new Error(
             `Access to system table '${relName}' is forbidden.`
           );
         }
 
-        state.tablesAccessed.add(relName);
-        localBaseTables.push(relName);
+        const resolved = resolveSqlObjectReference(schemaName, relName, this.objectIndex);
+        if (!resolved.ok) {
+          throw new Error(resolved.reason);
+        }
+        const canonicalName = resolved.canonical;
+
+        state.tablesAccessed.add(canonicalName);
+        localBaseTables.push(canonicalName);
 
         if (
-          !this.tableMetadata[relName] &&
-          !this.extraAllowedViews.has(relName)
+          !this.tableMetadata[canonicalName] &&
+          !this.extraAllowedViews.has(canonicalName)
         ) {
           throw new Error(
-            `Access denied: table '${relName}' is not in the authorized catalog.`
+            `Access denied: table '${canonicalName}' is not in the authorized catalog.`
           );
         }
 
-        if (!state.allowedTables.has(relName)) {
+        if (!state.allowedTables.has(canonicalName)) {
           throw new Error(
-            `Access denied: table '${relName}' requires higher privileges for role '${state.role}'.`
+            `Access denied: table '${canonicalName}' requires higher privileges for role '${state.role}'.`
           );
         }
       }
@@ -1338,8 +1500,13 @@ export class PostgresAstValidator {
   }
 
   private isDirectStarColumnRef(node: any): boolean {
-    if (!node?.ColumnRef || !Array.isArray(node.ColumnRef.fields)) return false;
-    return node.ColumnRef.fields.some((f: any) => Boolean(f?.A_Star));
+    if (node?.ColumnRef && Array.isArray(node.ColumnRef.fields)) {
+      return node.ColumnRef.fields.some((f: any) => Boolean(f?.A_Star));
+    }
+    if (node?.A_Indirection && Array.isArray(node.A_Indirection.indirection)) {
+      return node.A_Indirection.indirection.some((i: any) => Boolean(i?.A_Star));
+    }
+    return false;
   }
 
   private validateExpr(
@@ -1347,7 +1514,8 @@ export class PostgresAstValidator {
     state: PgValidationState,
     activeCtes: Set<string>,
     localBaseTables: readonly string[],
-    nestingLevel: number
+    nestingLevel: number,
+    localWholeRowRefs: ReadonlySet<string> = new Set()
   ): void {
     if (!node || typeof node !== "object") return;
 
@@ -1358,7 +1526,8 @@ export class PostgresAstValidator {
           state,
           activeCtes,
           localBaseTables,
-          nestingLevel
+          nestingLevel,
+          localWholeRowRefs
         );
       }
       return;
@@ -1373,7 +1542,8 @@ export class PostgresAstValidator {
           state,
           activeCtes,
           localBaseTables,
-          nestingLevel
+          nestingLevel,
+          localWholeRowRefs
         );
       }
       if (sl.subselect?.SelectStmt) {
@@ -1399,6 +1569,16 @@ export class PostgresAstValidator {
       return;
     }
 
+    // Wildcard inside A_Indirection (e.g. (tbl).*) or similar wrapper nodes
+    if (node.A_Star !== undefined) {
+      if (!roleHasPiiAccess(state.role, this.piiAccessRoles)) {
+        throw new Error(
+          `Wildcard column reference '*' inside expressions is prohibited for role '${state.role}'.`
+        );
+      }
+      return;
+    }
+
     // ColumnRef
     if (node.ColumnRef) {
       const fields: any[] = Array.isArray(node.ColumnRef.fields)
@@ -1416,6 +1596,11 @@ export class PostgresAstValidator {
       const stringParts = fields
         .map((f) => f?.String?.sval)
         .filter((s): s is string => typeof s === "string");
+      if (stringParts.length === 1 && localWholeRowRefs.has(stringParts[0].toLowerCase())) {
+        throw new Error(
+          `Whole-row relation reference '${stringParts[0].toLowerCase()}' is prohibited for role '${state.role}'. Explicitly select non-sensitive columns.`
+        );
+      }
       if (stringParts.length > 0) {
         const colName = stringParts[stringParts.length - 1];
         this.checkColumnPermission(colName, state, localBaseTables);
@@ -1606,7 +1791,8 @@ export class PostgresAstValidator {
           state,
           activeCtes,
           localBaseTables,
-          nestingLevel
+          nestingLevel,
+          localWholeRowRefs
         );
       }
     }

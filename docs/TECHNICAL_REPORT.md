@@ -1,9 +1,11 @@
 # Technical Remediation and Credibility Audit Report: mcp-secure-db
 
+> **Historical snapshot.** This document describes a previous revision. Its measurements, release status, estimates and roadmap are historical. For this branch use [the evidence ledger](../docs/CLAIMS.md), the current README and fresh test results.
+
 > **Maturity Status**: Hardened reference implementation and proof of concept  
 > **Framework**: `mcp-use` TypeScript SDK (`2.12.2` [E:CLAIM-001])  
-> **Database Sandbox**: Worker-isolated `node:sqlite` (`Node >= 22.13.0` / Node `24` [E:CLAIM-011], [E:CLAIM-025], [E:CLAIM-026]) and PostgreSQL connection pool (`pg.Pool` [E:CLAIM-043])  
-> **Test Coverage**: 199 automated tests across 16 test suites [E:CLAIM-048]
+> **Database Sandbox**: Worker-isolated `node:sqlite` (`Node >= 24.12.0` / Node `24` [E:CLAIM-011], [E:CLAIM-025], [E:CLAIM-026]) and PostgreSQL connection pool (`pg.Pool` [E:CLAIM-043])
+> **Verification** — Run `pnpm test` for the default suite and `pnpm run test:integration` with disposable services for live coverage [E:CLAIM-048].
 
 ---
 
@@ -95,7 +97,7 @@ Sensitive columns (`billing_email`, `stripe_customer_id`, `webhook_secret`, `cli
 Query execution results are marked with `untrustedData: true` and an explicit prompt safety advisory instructing calling models that database contents represent untrusted user content [E:CLAIM-046].
 
 ### 3.7 Persistent Redacted Audit Logging (P4)
-`AuditLogger` maintains a 100-entry in-memory ring buffer for low-latency status inspection while appending all audit records to an append-only JSONL log on disk (`data/audit.jsonl`) [E:CLAIM-045]. Queries undergo sensitive literal redaction (scrubbing emails, tokens, secrets, IP addresses) before persistence [E:CLAIM-045].
+`AuditLogger` keeps recent events in memory. File persistence, hash verification and remote delivery depend on configuration. Storage and delivery failures can leave gaps [E:CLAIM-045] [E:CLAIM-101].
 
 ### 3.8 Experimental PostgreSQL Adapter (P4)
 `PostgresSecureAdapter` provides configuration templates and query validation for PostgreSQL environments [E:CLAIM-043]. Enforces read-only transaction parameters, `statement_timeout = '3000ms'`, and system catalog allowlists [E:CLAIM-043]. Marked `EXPERIMENTAL` due to absence of live local cluster [E:CLAIM-043].
@@ -104,7 +106,7 @@ Query execution results are marked with `untrustedData: true` and an explicit pr
 
 ## 4. Empirical Evidence and Verification Suite
 
-The repository contains 199 automated tests across 16 test files [E:CLAIM-048]:
+Run `pnpm test` for the default suite and `pnpm run test:integration` with disposable services for live coverage [E:CLAIM-048]. The following table records the scope of the original review.
 
 ### 4.1 Public Bypass Corpus (`tests/bypass-corpus/`)
 A structured corpus of 32 adversarial vectors categorized across 6 attack families [E:CLAIM-039]:
@@ -126,10 +128,10 @@ A deterministic linear congruential PRNG fuzzer evaluates 300 generated and muta
 32 adversarial attack vectors targeting AST parser edge cases, authorizer reentrancy, CTE depth limits, tautology variations, and PII exfiltration channels [E:CLAIM-042]. All 32 attacks are verified to fail closed [E:CLAIM-042].
 
 ### 4.5 Reproducible Latency Benchmark (`bench/validator.bench.ts`)
-Executed on Node v24.12.0 x64 with 1,000 warm-up iterations and 10,000 timed iterations per query [E:CLAIM-022]:
-- **Simple Projection**: p50 0.334 ms, p95 1.102 ms, p99 3.344 ms (1668 ops/sec) [E:CLAIM-022].
-- **Relational Join**: p50 0.395 ms, p95 1.030 ms, p99 1.904 ms (1848 ops/sec) [E:CLAIM-022].
-- **Aggregate Grouping**: p50 0.725 ms, p95 3.509 ms, p99 11.280 ms (751 ops/sec) [E:CLAIM-022].
+The archived validator run used Node v24.12.0 x64. It excludes database execution and network latency [E:CLAIM-022].
+- **Simple projection** — p50 0.394 ms, p95 1.297 ms, p99 5.39 ms (1542.3 ops/sec) [E:CLAIM-022].
+- **Relational join** — p50 0.823 ms, p95 1.862 ms, p99 4.494 ms (1061.1 ops/sec) [E:CLAIM-022].
+- **Grouped aggregate** — p50 0.689 ms, p95 1.857 ms, p99 4.93 ms (1085.3 ops/sec) [E:CLAIM-022].
 
 ---
 
@@ -176,24 +178,24 @@ As documented in `docs/OPEN_QUESTIONS.md`:
 
 ---
 
-## 8. Acceptance Criteria Evaluation and Sign-Off
+## 8. Historical acceptance checks
 
-The repository was evaluated against all 8 acceptance criteria:
+The table records an earlier evaluation. Re-run the checks and review their scope before release.
 
-| Criterion | Requirement | Verification Command / File | Status |
+| Criterion | Requirement | Verification command or file | Earlier result |
 | :--- | :--- | :--- | :--- |
-| **1. Clean CI Suite** | `pnpm test`, `claims:lint`, and `deps:verify` pass on clean checkout | `pnpm test` (199 tests pass) [E:CLAIM-048] | **PASSED** |
+| **1. Default suite** | Build CLI, unit tests and repository checks | `pnpm test` [E:CLAIM-048] | **PASSED** |
 | **2. Worker Timeout Kill** | Slow recursive CTE terminated via `worker.terminate()` in tests | `tests/sqlite-controls.test.ts` [E:CLAIM-025] | **PASSED** |
 | **3. Allowlists & Bypass Corpus** | Function/table allowlists active; 32 bypass cases fail closed | `tests/bypass-corpus.test.ts` [E:CLAIM-039] | **PASSED** |
 | **4. Differential & Fuzz Runs** | Differential testing (93 queries) and fuzzing (300 queries) pass | `tests/differential.test.ts`, `tests/fuzz.test.ts` [E:CLAIM-040], [E:CLAIM-041] | **PASSED** |
 | **5. Latency Benchmark** | Percentiles measured and cited via evidence tags | `bench/results.json`, `bench/validator.bench.ts` [E:CLAIM-022] | **PASSED** |
 | **6. Accurate Threat Model** | Threat model and Limitations section match code reality | `docs/THREAT_MODEL.md` [E:CLAIM-047] | **PASSED** |
 | **7. Persistent Redacted Audit** | Append-only JSONL log with literal scrubbing implemented | `src/database/audit.ts`, `tests/audit.test.ts` [E:CLAIM-045] | **PASSED** |
-| **8. Claims Ledger Mapping** | Every factual/security claim maps to `SUPPORTED` in ledger | `docs/CLAIMS.md`, `scripts/claims-lint.ts` [E:CLAIM-037] | **PASSED** |
+| **8. Evidence references** | Review tags, paths and restricted wording | `docs/CLAIMS.md`, `scripts/claims-lint.ts` [E:CLAIM-037] | **PASSED** |
 
-### Formal Classification
+### Scope of evidence
 
-Because all 8 acceptance criteria are satisfied, `mcp-secure-db` earns the designation of a **hardened reference implementation and proof of concept**. It provides demonstrable defense-in-depth protections for AI database queries over MCP.
+These checks support evaluation as a reference implementation. Production acceptance requires review of the selected policy, deployment and failure behavior.
 
 ---
 
