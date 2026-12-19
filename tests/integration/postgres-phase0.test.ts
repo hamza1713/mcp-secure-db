@@ -80,19 +80,23 @@ describe("Live PostgreSQL Phase 0: masked views and audit sink", () => {
     const writer = new pg.Pool({ connectionString: url.toString() });
     const replicaId = randomUUID();
     const audit = new AuditLogger({ enablePersistence: false });
-    const sink = new PostgresAuditSink({ pool: writer, replicaId });
+    const sink = new PostgresAuditSink({ pool: writer, replicaId, requireReceipts: true });
     audit.registerDriver(sink);
     try {
       await audit.initDrivers();
-      const entry = audit.log({
+      const entry = await audit.confirmRelease({
         principal: "live-audit@corp.test", role: "analyst", query: "SELECT 1",
-        status: "SUCCESS", executionTimeMs: 0.75,
+        executionTimeMs: 0.75,
       });
       await audit.flushDrivers();
       const { rows } = await writer.query(
         "SELECT id, replica_id, entry_hash FROM mcp_audit.audit_log WHERE id = $1", [entry.id]
       );
       expect(rows).toEqual([{ id: entry.id, replica_id: replicaId, entry_hash: entry.entryHash }]);
+      const restarted = new PostgresAuditSink({ pool: writer, replicaId, requireReceipts: true });
+      await restarted.confirm(entry);
+      await expect(restarted.confirm({ ...entry, entryHash: "different" })).rejects.toThrow(/mismatched/);
+      await restarted.close();
       const { rows: [rights] } = await writer.query(`
         SELECT has_table_privilege(current_user, 'mcp_audit.audit_log', 'UPDATE,DELETE') AS mutate,
                has_schema_privilege(current_user, 'mcp_audit', 'CREATE') AS ddl,

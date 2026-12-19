@@ -320,7 +320,7 @@ export const AuditPolicySchema = z
       .strict()
       .default({ enabled: true }),
     sinks: z.array(AuditSinkSchema).max(8).default([]),
-    /** When true, refuse new data queries if a remote audit sink queue is full or unhealthy. */
+    /** Require every remote sink to confirm the release intent before returning query results. */
     fail_closed: z.boolean().default(false),
   })
   .strict();

@@ -557,9 +557,11 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 
 ---
 
-**Remote audit sinks.** Configure `audit.sinks` in the policy. The PostgreSQL sink uses a separate pool from `MCP_SECURE_DB_AUDIT_DATABASE_URL`. Provision the table through a migration account. The runtime writer needs schema usage, INSERT and SELECT on the ID column for conflict handling. Keep the query role read-only. See `docker/postgres/init/04-audit.sql` for a disposable test fixture with additional receipt verification grants. Never use fixture credentials outside testing [E:CLAIM-101].
+**Remote audit sinks.** Configure `audit.sinks` in the policy. The PostgreSQL sink uses a separate pool from `MCP_SECURE_DB_AUDIT_DATABASE_URL`. Provision the table through a migration account. Grant the writer schema usage, INSERT and SELECT on `id`. Before enabling strict confirmation, also grant SELECT on `replica_id` and `entry_hash` so the writer can check new records and retries. Keep the query role read-only. See `docker/postgres/init/04-audit.sql` for a disposable fixture [E:CLAIM-101].
 
-Webhook URLs and optional signing keys come from environment variables. Buffered exports can be lost on failure. `audit.fail_closed` checks configured sink health before execution. It does not confirm persistence of each event [E:CLAIM-101].
+**Strict confirmation.** With `audit.fail_closed: true`, both SQL tools check sink health before execution. After preparing a result, the gateway waits up to five seconds for every configured sink to confirm its `RELEASE_INTENT`. A failed confirmation withholds the result without charging rows. A receipt records intent only. Later checks or a disconnect can still stop delivery. Other buffered events can be lost on a crash [E:CLAIM-101].
+
+Webhook URLs and optional signing keys come from environment variables. For a batch containing a release intent, store the entries durably before responding. Return HTTP 200 with `X-MCP-Audit-Receipt` set to the lowercase hexadecimal SHA-256 digest of the exact request body bytes. HTTP 202, redirects and missing or incorrect receipts fail confirmation. Use a trusted HTTPS receiver and deduplicate retries by event ID, checking the replica and entry hash. The gateway trusts the receiver to honor this storage contract. If an outage leaves a failed batch queued, restore the receiver and check `/readyz` after the next successful flush [E:CLAIM-101].
 
 ### 8.6 Human approval and break-glass
 

@@ -133,6 +133,8 @@ export type AuditStatus =
   | "TIMEOUT"
   | "ERROR"
   | "ROTATION_ANCHOR"
+  /** Candidate result, before row charging and transport handoff. */
+  | "RELEASE_INTENT"
   /** Held until an approval bound to this exact request is presented. */
   | "PENDING_APPROVAL"
   /** Ran with a valid approval, or an approval was granted. */

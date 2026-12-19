@@ -1,5 +1,5 @@
 /**
- * In-memory buffered audit sink drivers. Delivery is best effort.
+ * Buffered audit drivers with per-entry confirmation for mandatory releases.
  *
  * Allows multi-replica deployments to ship tamper-evident hash-chained audit
  * entries centrally to PostgreSQL or a signed HTTP/SIEM webhook without
@@ -22,6 +22,7 @@ export interface AuditSinkDriver {
   readonly name: string;
   init(): Promise<void>;
   enqueue(entry: AuditLogEntry): boolean;
+  confirm?(entry: AuditLogEntry): Promise<void>;
   flush(): Promise<void>;
   close(): Promise<void>;
   getStats(): AuditSinkStats;
@@ -57,6 +58,10 @@ abstract class BufferedAuditSink implements AuditSinkDriver {
   private timer?: ReturnType<typeof setInterval>;
   private flushInFlight: Promise<void> | null = null;
   private closed = false;
+  private readonly receipts = new Map<AuditLogEntry, {
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  }>();
 
   constructor(opts: {
     replicaId?: string;
@@ -104,8 +109,20 @@ abstract class BufferedAuditSink implements AuditSinkDriver {
     return true;
   }
 
+  public confirm(entry: AuditLogEntry): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.receipts.set(entry, { resolve, reject });
+      if (!this.enqueue(entry)) {
+        this.receipts.delete(entry);
+        reject(new Error("Audit queue unavailable"));
+        return;
+      }
+      void this.flush().catch(() => {});
+    });
+  }
+
   public async flush(): Promise<void> {
-    if (this.flushInFlight) {
+    while (this.flushInFlight) {
       await this.flushInFlight;
       if (this.queue.length === 0) return;
     }
@@ -115,6 +132,10 @@ abstract class BufferedAuditSink implements AuditSinkDriver {
         try {
           await this.writeBatch(batch);
           this.queue.splice(0, batch.length);
+          for (const entry of batch) {
+            this.receipts.get(entry)?.resolve();
+            this.receipts.delete(entry);
+          }
           this.written += batch.length;
           this.healthy = true;
           this.metrics?.incCounter(
@@ -124,6 +145,9 @@ abstract class BufferedAuditSink implements AuditSinkDriver {
             batch.length
           );
         } catch (err) {
+          // Retain the queue for retry, but never release a waiting caller later.
+          for (const receipt of this.receipts.values()) receipt.reject(err);
+          this.receipts.clear();
           this.failed += batch.length;
           this.healthy = false;
           this.metrics?.incCounter(
@@ -160,13 +184,14 @@ abstract class BufferedAuditSink implements AuditSinkDriver {
       queued: this.queue.length,
       written: this.written,
       failed: this.failed,
-      healthy: this.healthy && this.queue.length < this.maxQueueSize,
+      healthy: !this.closed && this.healthy && this.queue.length < this.maxQueueSize,
     };
   }
 }
 
 export interface PostgresAuditSinkOptions {
   pool: pg.Pool;
+  requireReceipts?: boolean;
   schema?: string;
   table?: string;
   replicaId?: string;
@@ -183,6 +208,7 @@ export interface PostgresAuditSinkOptions {
 export class PostgresAuditSink extends BufferedAuditSink {
   public readonly name = "postgres";
   private readonly pool: pg.Pool;
+  private readonly requireReceipts: boolean;
   private readonly schema: string;
   private readonly table: string;
   private readonly fqTable: string;
@@ -190,19 +216,22 @@ export class PostgresAuditSink extends BufferedAuditSink {
   constructor(opts: PostgresAuditSinkOptions) {
     super(opts);
     this.pool = opts.pool;
+    this.requireReceipts = opts.requireReceipts ?? false;
     this.schema = (opts.schema ?? "mcp_audit").toLowerCase();
     this.table = (opts.table ?? "audit_log").toLowerCase();
     this.fqTable = `${quotePgIdent(this.schema)}.${quotePgIdent(this.table)}`;
   }
 
   protected async onInit(): Promise<void> {
-    // DDL is performed by the operator. The writer needs INSERT and SELECT(id)
+    // DDL is performed by the operator. The writer needs INSERT and receipt columns
     // for the explicit ON CONFLICT target, but never CREATE, UPDATE or DELETE.
     const { rows } = await this.pool.query(
       `SELECT has_table_privilege(current_user, $1, 'INSERT')
          AND has_column_privilege(current_user, $1, 'id', 'SELECT')
+         AND (NOT $2::boolean OR (has_column_privilege(current_user, $1, 'replica_id', 'SELECT')
+         AND has_column_privilege(current_user, $1, 'entry_hash', 'SELECT')))
          AND current_setting('transaction_read_only') = 'off' AS writable`,
-      [this.fqTable]
+      [this.fqTable, this.requireReceipts]
     );
     if (rows[0]?.writable !== true) {
       throw new Error("AuditUnavailable: provision a writable audit destination and append-only role.");
@@ -288,6 +317,19 @@ export class PostgresAuditSink extends BufferedAuditSink {
         payloads,
       ]
     );
+    if (!this.requireReceipts && !batch.some((e) => e.status === "RELEASE_INTENT")) return;
+    // A conflicting ID may be a retry after a lost reply. Check the committed row.
+    const { rows } = await this.pool.query<{ id: string; replica_id: string; entry_hash: string }>(
+      `SELECT id, replica_id, entry_hash FROM ${this.fqTable} WHERE id = ANY($1::text[])`,
+      [ids]
+    );
+    const stored = new Map(rows.map((row) => [row.id, row]));
+    for (const entry of batch) {
+      const row = stored.get(entry.id);
+      if (!row || row.replica_id !== this.replicaId || !entry.entryHash || row.entry_hash !== entry.entryHash) {
+        throw new Error("Audit receipt missing or mismatched");
+      }
+    }
   }
 }
 
@@ -344,16 +386,24 @@ export class WebhookAuditSink extends BufferedAuditSink {
     }
 
     let lastErr: unknown;
+    const expected = batch.some((entry) => entry.status === "RELEASE_INTENT")
+      ? crypto.createHash("sha256").update(body).digest("hex") : undefined;
     const delays = [50, 150];
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       try {
         const res = await this.fetchFn(this.url, {
           method: "POST",
+          ...(expected ? { redirect: "error" as const } : {}),
           headers,
           body,
           signal: AbortSignal.timeout(this.timeoutMs),
         });
-        if (res.ok) return;
+        if (res.ok) {
+          if (expected && (res.status === 202 || res.headers.get("x-mcp-audit-receipt") !== expected)) {
+            throw new Error("Audit receipt missing or mismatched");
+          }
+          return;
+        }
         lastErr = new Error(`Audit webhook returned HTTP ${res.status}`);
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw lastErr;

@@ -360,7 +360,7 @@ export function createSecureMcpServer(
       pool.on("error", () => activeLogger.warn({ event: "audit_pool_error" }));
       auditPools.push(pool);
       detachAuditDrivers.push(activeAudit.registerDriver(new PostgresAuditSink({
-        ...common, pool, schema: sinkCfg.schema, table: sinkCfg.table,
+        ...common, pool, schema: sinkCfg.schema, table: sinkCfg.table, requireReceipts: policy.audit.failClosed,
       })));
     } else {
       detachAuditDrivers.push(activeAudit.registerDriver(new WebhookAuditSink({
@@ -1341,6 +1341,17 @@ export function createSecureMcpServer(
         : {}),
     };
     const response = checkedResult(payload, policy.maxResultBytes);
+    if (policy.audit.failClosed) {
+      await activeAudit.confirmRelease({
+        requestId: ctx.requestId,
+        principal: ctx.secCtx.principal,
+        ...auditIdentity(ctx.secCtx),
+        tenantId: ctx.secCtx.tenantId,
+        tool: ctx.tool,
+        query: ctx.query,
+        rowCount: rows.length,
+      });
+    }
     await engine.verifyAccess?.(grantOf(ctx.secCtx));
     const agent = agentBudgetKey(ctx.secCtx);
     await queryRateLimiter.chargeReleasedRows(ctx.secCtx.principal, ctx.secCtx.role, rows.length,
@@ -1479,11 +1490,18 @@ export function createSecureMcpServer(
     const engineReady = await engine.healthCheck();
     // With a shared store, the gateway cannot serve queries while it is down.
     const storeReady = rateLimitStore ? await queryRateLimiter.ping() : true;
-    const ready = engineReady && storeReady;
+    let auditReady = true;
+    try {
+      activeAudit.assertWritable(policy.audit.failClosed);
+    } catch {
+      auditReady = false;
+    }
+    const ready = engineReady && storeReady && auditReady;
     const poolStats = engine.getPoolStats?.() ?? engine.getPgPoolStats?.();
     return c.json(
       {
         status: ready ? (engine.accessState?.() === "restricted" ? "degraded" : "ready") : "not_ready",
+        auditReady,
         service: "mcp-secure-db",
         engine: policy.engine.type,
         rateLimitStore: {
@@ -1975,7 +1993,7 @@ export function createSecureMcpServer(
 
     try {
       await ensureEngineReady();
-      activeAudit.assertWritable();
+      activeAudit.assertWritable(policy.audit.failClosed);
 
       if (
         privacyBudgetStore &&
@@ -2027,12 +2045,12 @@ export function createSecureMcpServer(
         { beforeDispatch: gate.beforeDispatch, requestId, tenantId: secCtx.tenantId, auditIdentity: agentAuditFields(secCtx) }
       );
 
-      activeMetrics.incRequest(
-        "tools/call",
-        "execute_analytical_sql",
-        secCtx.role,
-        "SUCCESS"
-      );
+      const response = await deliverResult(result, {
+        secCtx, tool: "execute_analytical_sql", requestId, query,
+        signal: ctx?.request?.raw?.signal ?? ctx?.signal,
+      });
+      if ("isError" in response && response.isError) return response;
+      activeMetrics.incRequest("tools/call", "execute_analytical_sql", secCtx.role, "SUCCESS");
       activeLogger.info({
         event: "query_executed",
         requestId,
@@ -2044,7 +2062,7 @@ export function createSecureMcpServer(
         rowCount: result.rowCount,
       });
 
-      return await deliverResult(result, { secCtx, tool: "execute_analytical_sql", requestId, query, signal: ctx?.request?.raw?.signal ?? ctx?.signal });
+      return response;
     } catch (err: any) {
       activeMetrics.incRequest(
         "tools/call",
@@ -2447,7 +2465,7 @@ export function createSecureMcpServer(
             requestId,
           });
           if (!gate.ok) return gate.response;
-          activeAudit.assertWritable();
+          activeAudit.assertWritable(policy.audit.failClosed);
           const result = await engine.executeParameterizedQuery(
             compiled.parameterizedSql,
             boundValues,
@@ -2464,6 +2482,14 @@ export function createSecureMcpServer(
             }
           );
 
+          const response = await deliverResult(result, {
+            signal: ctx?.request?.raw?.signal ?? ctx?.signal,
+            secCtx,
+            tool: tmplName,
+            requestId,
+            query: pre.definition.sql,
+          });
+          if ("isError" in response && response.isError) return response;
           activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
           activeLogger.info({
             event: "template_executed",
@@ -2476,13 +2502,7 @@ export function createSecureMcpServer(
             rowCount: result.rowCount,
           });
 
-          return await deliverResult(result, {
-            signal: ctx?.request?.raw?.signal ?? ctx?.signal,
-            secCtx,
-            tool: tmplName,
-            requestId,
-            query: pre.definition.sql,
-          });
+          return response;
         } catch (err: any) {
           if (err instanceof TenantContextRequiredError) {
             activeAudit.log({

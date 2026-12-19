@@ -649,11 +649,41 @@ export class AuditLogger {
     }
   }
 
+  async confirmRelease(
+    entry: Omit<AuditLogEntry, "id" | "timestamp" | "seq" | "prevHash" | "entryHash" | "hashAlg" | "status">,
+    timeoutMs = 5000
+  ): Promise<AuditLogEntry> {
+    if (!this.drivers.length) throw new Error("AuditUnavailable: missing mandatory destination.");
+    const receipts: Promise<void>[] = [];
+    const intent = this.record({ ...entry, status: "RELEASE_INTENT" }, receipts);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(receipts),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Audit timeout")), timeoutMs);
+        }),
+      ]);
+      return intent;
+    } catch {
+      throw new Error("AuditUnavailable: result withheld because audit confirmation failed.");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   log(
     entry: Omit<
       AuditLogEntry,
       "id" | "timestamp" | "seq" | "prevHash" | "entryHash" | "hashAlg"
     >
+  ): AuditLogEntry {
+    return this.record(entry);
+  }
+
+  private record(
+    entry: Parameters<AuditLogger["log"]>[0],
+    receipts?: Promise<void>[]
   ): AuditLogEntry {
     this.ensureChainInitialized();
     // Records carry the base role only; an internal grant key never reaches the
@@ -736,9 +766,13 @@ export class AuditLogger {
     // signed and written, so the local chain stays the record of truth.
     for (const driver of this.drivers) {
       try {
-        driver.enqueue(fullEntry);
+        if (receipts) {
+          receipts.push(driver.confirm?.(fullEntry) ?? Promise.reject(new Error("Unsupported receipt")));
+        } else {
+          driver.enqueue(fullEntry);
+        }
       } catch {
-        // driver tracks its own failure metrics
+        receipts?.push(Promise.reject(new Error("Audit enqueue failed")));
       }
     }
     for (const sink of this.sinks) {
@@ -793,8 +827,9 @@ export class AuditLogger {
   }
 
   /** Throws when fail_closed is enabled and any configured durable sink is unhealthy/full. */
-  assertWritable(): void {
-    if (!this.failClosed || this.drivers.length === 0) return;
+  assertWritable(required = this.failClosed): void {
+    if (!required) return;
+    if (!this.drivers.length) throw new Error("AuditUnavailable: missing mandatory destination.");
     const unhealthy = this.drivers.filter((d) => !d.getStats().healthy);
     if (unhealthy.length > 0) {
       const names = unhealthy.map((d) => d.name).join(", ");
