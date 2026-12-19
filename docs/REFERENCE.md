@@ -559,6 +559,18 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 
 ---
 
+### Offline recovery
+
+Drain traffic and stop all writers first. For each private state directory, save the retained `audit.jsonl` chain and any `usage-*.db` journals. The CLI recognizes the standard audit filename and gateway journal names only. Run it separately for separate directories. Preserve the reported manifest digest independently and store the backup under restricted access. Use the same audit key for verification [E:CLAIM-105].
+
+```sh
+node dist/cli.js --backup-state ./data --out ./snapshot
+node dist/cli.js --restore-state ./snapshot --manifest-sha256 "$TRUSTED_DIGEST" --out ./restored
+node dist/cli.js --verify-audit ./restored/audit.jsonl --include-rotated
+```
+
+Use fresh destinations. Treat a failed restore directory as incomplete. Compare the reported file list and chain head with your inventory before switching paths. For a journal-only backup, omit the final audit command. Back up custom audit filenames, source databases, policy, grants and secrets separately. Snapshot Redis after draining and archive the PostgreSQL audit schema with its grants. Restore into isolated stores first. Compare receipts, expirations and counters before reopening traffic. An older Redis snapshot can revive consumed approvals. Keep access closed until affected approvals have expired or been revoked and usage has been reconciled. Never point a rollback at incompatible policy or state [E:CLAIM-105].
+
 ### Kubernetes audit storage
 
 For one writer, set `audit.persistence.enabled=true`. Pod replacement uses Recreate and can interrupt service. Multiple replicas cannot share this claim, even with ReadWriteMany. For rolling updates, configure a remote `audit.sink.type` and enable `audit.fail_closed` with a matching policy sink. The chart checks inline policy and the gateway checks the loaded policy. The default emptyDir does not preserve local records or refund journals across replacement. Supply private durable storage separately if those files must survive pod deletion [E:CLAIM-104].

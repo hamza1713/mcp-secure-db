@@ -36,7 +36,7 @@ audit:
   sinks:
     - type: webhook
 EOF
-helm install rolling "$chart" "${image[@]}" -f "$chart/ci/multi-replica-values.yaml" \
+helm install rolling "$chart" "${image[@]}" --set image.tag=previous -f "$chart/ci/multi-replica-values.yaml" \
   --set fullnameOverride=rolling --set audit.localEnabled=false --set audit.sink.type=webhook \
   --set-file policy.content="$RUNNER_TEMP/remote.yaml" \
   --set-string secrets.values.MCP_SECURE_DB_AUDIT_WEBHOOK_URL=http://receiver:9000 --wait
@@ -55,7 +55,13 @@ probe_replicas() {
     if(ids.size<Number(process.argv[1])) throw Error("missing replica receipts")' "$1"
 }
 probe_replicas 2
-kubectl rollout restart deployment/rolling
+helm upgrade rolling "$chart" --reuse-values --set image.tag=ci --wait
 kubectl rollout status deployment/rolling --timeout=180s
 probe_replicas 4
+helm test rolling
+[[ "$(kubectl get deployment rolling -o jsonpath='{.spec.template.spec.containers[0].image}')" == mcp-secure-db:ci ]]
+helm rollback rolling 1 --wait --timeout 5m
+kubectl rollout status deployment/rolling --timeout=180s
+[[ "$(kubectl get deployment rolling -o jsonpath='{.spec.template.spec.containers[0].image}')" == mcp-secure-db:previous ]]
+probe_replicas 6
 helm test rolling

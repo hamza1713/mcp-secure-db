@@ -42,6 +42,8 @@ Options:
   --verify-audit [path]      Cryptographically verify SHA-256 / HMAC-SHA256 hash chain of an audit JSONL file, then exit
   --audit-path <path>        Explicit audit JSONL path for --verify-audit (defaults to $MCP_SECURE_DB_AUDIT_PATH or ./data/audit.jsonl)
   --include-rotated          With --verify-audit, also verify every retained rotated segment and the links between them
+  --backup-state <dir>       Copy audit.jsonl, retained segments and usage journals to a new --out directory offline
+  --restore-state <dir>      Verify --manifest-sha256 and restore into a new --out directory offline
   --version                 Show version
   --help                     Show this help message
 `);
@@ -78,6 +80,9 @@ async function main(): Promise<void> {
       "verify-audit": { type: "boolean", default: false },
       "audit-path": { type: "string" },
       "include-rotated": { type: "boolean", default: false },
+      "backup-state": { type: "string" },
+      "restore-state": { type: "string" },
+      "manifest-sha256": { type: "string" },
       offline: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", short: "v", default: false },
@@ -94,6 +99,20 @@ async function main(): Promise<void> {
   if (values.version) {
     process.stdout.write(`mcp-secure-db ${VERSION}\n`);
     process.exit(0);
+  }
+
+  if (values["backup-state"] !== undefined || values["restore-state"] !== undefined) {
+    const source = values["backup-state"] ?? values["restore-state"];
+    if (!source || !values.out || positionals.length ||
+        (values["backup-state"] !== undefined && values["restore-state"] !== undefined)) {
+      throw new Error("Specify one state source and a new --out directory.");
+    }
+    const { backupState, restoreState } = await import("./database/state-backup.js");
+    const result = values["backup-state"]
+      ? await backupState(source, values.out)
+      : restoreState(source, values.out, values["manifest-sha256"] ?? "");
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return;
   }
 
   if (values["verify-audit"]) {

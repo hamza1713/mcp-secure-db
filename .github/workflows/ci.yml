@@ -131,6 +131,12 @@ jobs:
       - name: Promote a disposable Redis replica and check shared state
         run: pnpm exec tsx scripts/redis-promotion.ts
 
+      - name: Restore the PostgreSQL audit archive and Redis snapshot into fresh stores
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+        run: bash scripts/restore-fixtures.sh
+
   chart:
     runs-on: ubuntu-latest
     steps:
@@ -176,7 +182,9 @@ jobs:
           cluster_name: chart-testing
 
       - name: Load the image into kind
-        run: kind load docker-image mcp-secure-db:ci --name chart-testing
+        run: |
+          git archive 6dce78d0124484a90e8ea44dea39907ef33c284b | docker build -t mcp-secure-db:previous -
+          kind load docker-image mcp-secure-db:ci mcp-secure-db:previous --name chart-testing
 
       - name: Install the chart with each ci/*-values.yaml and run helm test
         run: >
