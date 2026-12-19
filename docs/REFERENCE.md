@@ -546,7 +546,7 @@ Which roles may read PII is decided by each role's `allow_pii` setting in the po
 
 Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fails closed with `BLOCKED_RATE_LIMIT` [E:CLAIM-044].
 
-**Shared limits.** Set `rate_limiting.store: redis` and `MCP_SECURE_DB_REDIS_URL` for replicas. Admission failure denies queries. Returned rows are charged later and concurrent calls can exceed the threshold [E:CLAIM-073] [E:CLAIM-074].
+**Shared limits.** Set `rate_limiting.store: redis` and `MCP_SECURE_DB_REDIS_URL` for replicas. The same backend serves approvals, privacy budgets and rate limits. Readiness writes a short-lived key, so a read-only standby fails the probe. During a planned switch, drain requests, confirm replication, fence the old primary, promote the standby and route all replicas to the new writer. Check balances before reopening traffic. Run `pnpm exec tsx scripts/redis-promotion.ts` with Docker to rehearse a synchronized promotion. This drill assumes replication has caught up [E:CLAIM-073] [E:CLAIM-074].
 
 ### 8.5 Audit logging
 
@@ -702,7 +702,7 @@ The chart runs the gateway read-only and non-root, with `/healthz` and `/readyz`
 | `MCP_SECURE_DB_API_KEYS` | unset | JSON array of API keys (`token` or 64-hex `tokenSha256`, `principal`, `role`) matched with constant-time SHA-256 [E:CLAIM-053] |
 | `MCP_SECURE_DB_INSECURE_DEMO` | `false` | Allows credential-less callers to act as `public_viewer` outside `NODE_ENV=production`. **Never enable on shared hosts** [E:CLAIM-017] |
 | `MCP_SECURE_DB_AUDIT_PATH` | `./data/audit.jsonl` | Override path for the persistent rotating hash-chained JSONL audit log [E:CLAIM-055] [E:CLAIM-060] |
-| `MCP_SECURE_DB_RATE_LIMIT_STORE` | policy (`memory`) | `memory` or `redis`; overrides `rate_limiting.store` [E:CLAIM-073] |
+| `MCP_SECURE_DB_RATE_LIMIT_STORE` | policy (`memory`) | Can enable Redis. An explicit memory override conflicts with a Redis policy and stops startup [E:CLAIM-073] |
 | `MCP_SECURE_DB_REDIS_URL` | unset | Redis URL for the shared rate-limit store (`redis://` or `rediss://`); required when the store is `redis` [E:CLAIM-073] |
 | `MCP_SECURE_DB_REDIS_KEY_SECRET` | unset | Secret used to hash principals into Redis keys and trace attributes |
 | `MCP_SECURE_DB_OTEL_ENABLED` | `false` | Export tool-call traces and audit entries over OTLP/HTTP [E:CLAIM-075] [E:CLAIM-076] |

@@ -377,7 +377,25 @@ export class RedisApprovalStore implements ApprovalStore {
   }
 
   private async cmd<T>(args: string[]): Promise<T> {
-    return (await this.getClient()).sendCommand<T>(args);
+    const timeout = Math.round((this.options.connectTimeoutSeconds ?? 2) * 1000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
+    try {
+      return await Promise.race([
+        this.getClient().then((client) => {
+          if (expired) throw new Error("Approval store unavailable");
+          return client.sendCommand<T>(args);
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            expired = true;
+            reject(new Error("Approval store unavailable"));
+          }, timeout);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async script<T>(script: string, keys: string[], args: string[]): Promise<T> {

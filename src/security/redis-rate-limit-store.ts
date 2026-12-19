@@ -272,7 +272,8 @@ export class RedisRateLimitStore implements RateLimitStore {
   async ping(): Promise<boolean> {
     try {
       const client = await this.getClient();
-      return (await client.sendCommand<string>(["PING"])) === "PONG";
+      // A read-only replica also answers PING. Exercise a bounded write instead.
+      return (await client.sendCommand<string>(["SET", this.prefix + "ready", "1", "PX", "10000"])) === "OK";
     } catch {
       return false;
     }

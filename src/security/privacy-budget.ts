@@ -144,6 +144,8 @@ export class RedisPrivacyBudgetStore implements PrivacyBudgetStore {
         const { createClient } = await import("@redis/client");
         const c = createClient({
           url: this.url,
+          disableOfflineQueue: true,
+          commandOptions: { timeout: this.connectTimeoutMs },
           socket: { connectTimeout: this.connectTimeoutMs, reconnectStrategy: false },
         });
         c.on("error", () => {});

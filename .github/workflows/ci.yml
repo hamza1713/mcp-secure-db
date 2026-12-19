@@ -128,6 +128,9 @@ jobs:
           KEYCLOAK_URL: http://localhost:8080
         run: pnpm run test:integration --maxWorkers=1
 
+      - name: Promote a disposable Redis replica and check shared state
+        run: pnpm exec tsx scripts/redis-promotion.ts
+
   chart:
     runs-on: ubuntu-latest
     steps:

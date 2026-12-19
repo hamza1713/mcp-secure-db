@@ -115,6 +115,12 @@ describe("Rate-limit store configuration", () => {
     delete process.env.MCP_SECURE_DB_REDIS_URL;
     try {
       expect(() => createSecureMcpServer({ policy })).toThrow(/MCP_SECURE_DB_REDIS_URL is not set/);
+      process.env.MCP_SECURE_DB_RATE_LIMIT_STORE = "memory";
+      expect(() => createSecureMcpServer({ policy })).toThrow(/consistent storage/);
+      process.env.MCP_SECURE_DB_RATE_LIMIT_STORE = "redis";
+      const { MemoryApprovalStore } = await import("../src/security/approvals.js");
+      expect(() => createSecureMcpServer({ policy, approvalStore: new MemoryApprovalStore() }))
+        .toThrow(/consistent storage/);
       process.env.MCP_SECURE_DB_RATE_LIMIT_STORE = "postgres";
       expect(() => createSecureMcpServer()).toThrow(/must be "memory" or "redis"/);
     } finally {

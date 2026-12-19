@@ -144,6 +144,7 @@ export interface SecureMcpServerInstance {
   rateLimitStore?: RateLimitStore;
   /** Approvals and break-glass store, when the policy enables approvals. */
   approvalStore?: ApprovalStore;
+  privacyBudgetStore?: PrivacyBudgetStore;
   /** Closes resources owned by this instance other than the engine (e.g. Redis). */
   closeResources: () => Promise<void>;
   telemetry: Telemetry;
@@ -248,34 +249,39 @@ function oauthProviderForPolicy(policy: ResolvedPolicy) {
  * (if set) or the policy. Redis without MCP_SECURE_DB_REDIS_URL stops startup
  * rather than silently falling back to per-process limits.
  */
-function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undefined {
-  const envStore = process.env.MCP_SECURE_DB_RATE_LIMIT_STORE?.trim().toLowerCase();
-  if (envStore && envStore !== "memory" && envStore !== "redis") {
-    throw new Error(
-      `ConfigurationError: MCP_SECURE_DB_RATE_LIMIT_STORE must be "memory" or "redis" (got "${envStore}").`
-    );
+function sharedStores(policy: ResolvedPolicy, options: CreateSecureMcpServerOptions) {
+  const configured = process.env.MCP_SECURE_DB_RATE_LIMIT_STORE?.trim().toLowerCase();
+  if (configured && configured !== "memory" && configured !== "redis") {
+    throw new Error('ConfigurationError: MCP_SECURE_DB_RATE_LIMIT_STORE must be "memory" or "redis".');
   }
-  const kind = (envStore as "memory" | "redis" | undefined) ?? policy.rateLimiting.store;
-  if (kind !== "redis") return undefined;
+  const { store, keyPrefix, commandTimeoutSeconds } = policy.rateLimiting;
+  const required = store === "redis" || configured === "redis";
+  const shared = required || options.rateLimitStore?.kind === "redis";
+  const kind = shared ? "redis" : "memory";
+  if ((required && configured === "memory") ||
+      [options.rateLimiter, options.validationLimiter].some((limiter) => limiter && limiter.storeKind !== kind) ||
+      [options.rateLimitStore, options.approvalStore, options.privacyBudgetStore]
+        .some((backend) => backend && backend.kind !== kind)) {
+    throw new Error("ConfigurationError: accounting, approvals and privacy require consistent storage.");
+  }
   const url = process.env.MCP_SECURE_DB_REDIS_URL?.trim();
-  if (!url) {
-    throw new Error(
-      "ConfigurationError: rate-limit store is 'redis' but MCP_SECURE_DB_REDIS_URL is not set."
-    );
+  const privacy = policy.aggregates?.privacyBudgetPerHour !== undefined;
+  const approvals = policy.approvals.enabled;
+  if (shared && !url && (!options.rateLimitStore || (approvals && !options.approvalStore) ||
+      (privacy && !options.privacyBudgetStore))) {
+    throw new Error("ConfigurationError: rate-limit store is 'redis' but MCP_SECURE_DB_REDIS_URL is not set.");
   }
-  return new RedisRateLimitStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
-}
-
-/**
- * Approvals live in Redis when the policy shares rate limits through Redis
- * (so every replica sees the same approvals), otherwise in memory.
- */
-function approvalStoreForPolicy(policy: ResolvedPolicy, shared: boolean): ApprovalStore {
-  const url = process.env.MCP_SECURE_DB_REDIS_URL?.trim();
-  if (shared && url) {
-    return new RedisApprovalStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
-  }
-  return new MemoryApprovalStore();
+  const redis = shared && url ? { url, keyPrefix, connectTimeoutSeconds: commandTimeoutSeconds } : undefined;
+  return {
+    shared,
+    rateLimitStore: options.rateLimitStore ?? (redis ? new RedisRateLimitStore(redis) : undefined),
+    approvalStore: approvals ? options.approvalStore ??
+      (redis ? new RedisApprovalStore(redis) : new MemoryApprovalStore()) : undefined,
+    privacyBudgetStore: options.privacyBudgetStore ?? (privacy
+      ? redis ? new RedisPrivacyBudgetStore({ ...redis, keySecret: process.env.MCP_SECURE_DB_REDIS_KEY_SECRET?.trim() })
+        : new MemoryPrivacyBudgetStore(10_000, options.now)
+      : undefined),
+  };
 }
 
 /**
@@ -384,28 +390,7 @@ export function createSecureMcpServer(
   const rbac = new RBACManager({ roleTools, ...buildRoleAccessForPolicy(policy) });
   const inflight = new InflightTracker();
 
-  const rateLimitStore = options.rateLimitStore ?? rateLimitStoreForPolicy(policy);
-  const shared = rateLimitStore?.kind === "redis";
-  if ((policy.rateLimiting.store === "redis" && !shared) ||
-      (shared && !process.env.MCP_SECURE_DB_REDIS_URL?.trim() &&
-        (policy.approvals.enabled || policy.aggregates?.privacyBudgetPerHour !== undefined))) {
-    throw new Error("ConfigurationError: shared accounting, approvals and privacy require Redis.");
-  }
-  const approvalStore: ApprovalStore | undefined = policy.approvals.enabled
-    ? (options.approvalStore ?? approvalStoreForPolicy(policy, shared))
-    : undefined;
-  const privacyBudgetStore: PrivacyBudgetStore | undefined =
-    options.privacyBudgetStore ??
-    (policy.aggregates?.privacyBudgetPerHour !== undefined
-      ? shared && process.env.MCP_SECURE_DB_REDIS_URL?.trim()
-        ? new RedisPrivacyBudgetStore({
-            url: process.env.MCP_SECURE_DB_REDIS_URL.trim(),
-            keyPrefix: policy.rateLimiting.keyPrefix,
-            connectTimeoutSeconds: policy.rateLimiting.commandTimeoutSeconds,
-            keySecret: process.env.MCP_SECURE_DB_REDIS_KEY_SECRET?.trim(),
-          })
-        : new MemoryPrivacyBudgetStore(10_000, options.now)
-      : undefined);
+  const { rateLimitStore, shared, approvalStore, privacyBudgetStore } = sharedStores(policy, options);
   const clock = options.now ?? Date.now;
   const telemetry =
     options.telemetry ?? telemetryFromEnv({ serviceVersion: VERSION, metrics: activeMetrics });
@@ -2638,6 +2623,7 @@ Verify that blocked attempts are recorded in the audit log.`,
     rateLimitStore,
     telemetry,
     approvalStore,
+    privacyBudgetStore,
     closeResources: async () => {
       detachAuditSink();
       await activeAudit.closeDrivers();
