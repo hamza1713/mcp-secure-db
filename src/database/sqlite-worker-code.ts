@@ -32,6 +32,7 @@ const {
   maxPageCount,
   maxAuthorizerOps,
   maxRows,
+  maxResultBytes,
   workerResourceLimits,
 } = workerData;
 
@@ -346,7 +347,10 @@ function runQuery(sql, role, rowCap, params, transformAllow) {
     const bindParams = Array.isArray(params) ? params : [];
     const iterator = bindParams.length > 0 ? stmt.iterate(...bindParams) : stmt.iterate();
     const rows = [];
+    let size = 0;
     for (const row of iterator) {
+      size += Buffer.byteLength(JSON.stringify(row));
+      if (size > maxResultBytes) throw new Error("ResultTooLarge: SQLite retrieval exceeds byte limit.");
       if (useArrayMode && Array.isArray(row)) {
         const plainObj = {};
         for (let i = 0; i < columns.length; i++) {

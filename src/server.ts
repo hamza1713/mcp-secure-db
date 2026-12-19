@@ -1,4 +1,5 @@
 import pg from "pg";
+import { QueryAdmission, guardedDispatch } from "./security/query-admission.js";
 import crypto from "node:crypto";
 import { checkedResult } from "./security/result-release.js";
 import { MCPServer } from "mcp-use";
@@ -389,6 +390,7 @@ export function createSecureMcpServer(
   }
   const rbac = new RBACManager({ roleTools, ...buildRoleAccessForPolicy(policy) });
   const inflight = new InflightTracker();
+  const admission = new QueryAdmission(policy.work);
 
   const { rateLimitStore, shared, approvalStore, privacyBudgetStore } = sharedStores(policy, options);
   const clock = options.now ?? Date.now;
@@ -1261,6 +1263,7 @@ export function createSecureMcpServer(
     result: Awaited<ReturnType<QueryEngine["executeQuery"]>>,
     ctx: { secCtx: SecurityContext; tool: string; requestId: string; query: string; signal?: AbortSignal }
   ) {
+    ctx.signal?.throwIfAborted();
     const { mode, boundaryMarkers } = policy.injectionScan;
     const findings = mode === "off" ? [] : scanResult(result.columns, result.rows);
     if (findings.length > 0) {
@@ -1338,6 +1341,7 @@ export function createSecureMcpServer(
       });
     }
     await engine.verifyAccess?.(grantOf(ctx.secCtx));
+    ctx.signal?.throwIfAborted();
     const agent = agentBudgetKey(ctx.secCtx);
     await queryRateLimiter.chargeReleasedRows(ctx.secCtx.principal, ctx.secCtx.role, rows.length,
       agent ? { principal: agent, role: grantOf(ctx.secCtx) } : undefined, ctx.signal,
@@ -1923,158 +1927,160 @@ export function createSecureMcpServer(
       );
     }
 
-    const rateCheck = await acquireBudgets(queryRateLimiter, secCtx);
-    if (!rateCheck.allowed) {
-      activeAudit.log({
-        requestId,
-        principal: secCtx.principal,
-        ...auditIdentity(secCtx),
-        tenantId: secCtx.tenantId,
+    return admission.run(secCtx.principal, ctx?.request?.raw?.signal ?? ctx?.signal, async (signal) => {
+      const rateCheck = await acquireBudgets(queryRateLimiter, secCtx);
+      if (!rateCheck.allowed) {
+        activeAudit.log({
+          requestId,
+          principal: secCtx.principal,
+          ...auditIdentity(secCtx),
+          tenantId: secCtx.tenantId,
+          tool: "execute_analytical_sql",
+          query,
+          status: "BLOCKED_RATE_LIMIT",
+          reason: rateCheck.reason,
+          ruleFired:
+            rateCheck.code === "STORE_UNAVAILABLE"
+              ? "rate_limit_store_unavailable"
+              : "BLOCKED_RATE_LIMIT",
+        });
+        activeMetrics.incRequest(
+          "tools/call",
+          "execute_analytical_sql",
+          secCtx.role,
+          "BLOCKED_RATE_LIMIT"
+        );
+        activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
+        activeLogger.warn({
+          event: "rate_limit_blocked",
+          requestId,
+          role: secCtx.role,
+          tenantId: secCtx.tenantId,
+          tool: "execute_analytical_sql",
+          status: "BLOCKED_RATE_LIMIT",
+          detail: rateCheck.reason,
+        });
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `RateLimitExceeded: ${rateCheck.reason}`,
+            },
+          ],
+        };
+      }
+
+      const gate = await approvalGate({
+        secCtx,
         tool: "execute_analytical_sql",
-        query,
-        status: "BLOCKED_RATE_LIMIT",
-        reason: rateCheck.reason,
-        ruleFired:
-          rateCheck.code === "STORE_UNAVAILABLE"
-            ? "rate_limit_store_unavailable"
-            : "BLOCKED_RATE_LIMIT",
-      });
-      activeMetrics.incRequest(
-        "tools/call",
-        "execute_analytical_sql",
-        secCtx.role,
-        "BLOCKED_RATE_LIMIT"
-      );
-      activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
-      activeLogger.warn({
-        event: "rate_limit_blocked",
+        sql: query,
+        validateSql: query,
+        approvalId: approval_id,
         requestId,
-        role: secCtx.role,
-        tenantId: secCtx.tenantId,
-        tool: "execute_analytical_sql",
-        status: "BLOCKED_RATE_LIMIT",
-        detail: rateCheck.reason,
       });
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text" as const,
-            text: `RateLimitExceeded: ${rateCheck.reason}`,
-          },
-        ],
-      };
-    }
+      if (!gate.ok) return gate.response;
 
-    const gate = await approvalGate({
-      secCtx,
-      tool: "execute_analytical_sql",
-      sql: query,
-      validateSql: query,
-      approvalId: approval_id,
-      requestId,
-    });
-    if (!gate.ok) return gate.response;
+      try {
+        await ensureEngineReady();
+        activeAudit.assertWritable(policy.audit.failClosed);
 
-    try {
-      await ensureEngineReady();
-      activeAudit.assertWritable(policy.audit.failClosed);
-
-      if (
-        privacyBudgetStore &&
-        policy.aggregates?.privacyBudgetPerHour !== undefined &&
-        policy.aggregateOnlyRoles.includes(grantOf(secCtx))
-      ) {
-        const preVal = engine.validate(query, grantOf(secCtx));
-        if (preVal.valid && preVal.groupSizeColumn) {
-          const protectedTables = preVal.tablesAccessed.filter(
-            (t) => Boolean(policy.aggregates?.tables[t])
-          );
-          if (protectedTables.length > 0) {
-            const pb = await privacyBudgetStore.consume(
-              secCtx.principal,
-              protectedTables,
-              policy.aggregates.privacyBudgetPerHour
+        if (
+          privacyBudgetStore &&
+          policy.aggregates?.privacyBudgetPerHour !== undefined &&
+          policy.aggregateOnlyRoles.includes(grantOf(secCtx))
+        ) {
+          const preVal = engine.validate(query, grantOf(secCtx));
+          if (preVal.valid && preVal.groupSizeColumn) {
+            const protectedTables = preVal.tablesAccessed.filter(
+              (t) => Boolean(policy.aggregates?.tables[t])
             );
-            if (!pb.allowed) {
-              activeAudit.log({
-                requestId,
-                principal: secCtx.principal,
-                ...auditIdentity(secCtx),
-                tenantId: secCtx.tenantId,
-                tool: "execute_analytical_sql",
-                query,
-                status: "BLOCKED_RATE_LIMIT",
-                ruleFired: "privacy_budget_exceeded",
-                reason: `Aggregate privacy budget exceeded for '${pb.table}' (${pb.used}/${pb.limit} per hour).`,
-              });
-              activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text" as const,
-                    text: `PrivacyBudgetExceeded: aggregate query budget exhausted for '${pb.table}' (${pb.used}/${pb.limit} queries/hour).`,
-                  },
-                ],
-              };
+            if (protectedTables.length > 0) {
+              const pb = await privacyBudgetStore.consume(
+                secCtx.principal,
+                protectedTables,
+                policy.aggregates.privacyBudgetPerHour
+              );
+              if (!pb.allowed) {
+                activeAudit.log({
+                  requestId,
+                  principal: secCtx.principal,
+                  ...auditIdentity(secCtx),
+                  tenantId: secCtx.tenantId,
+                  tool: "execute_analytical_sql",
+                  query,
+                  status: "BLOCKED_RATE_LIMIT",
+                  ruleFired: "privacy_budget_exceeded",
+                  reason: `Aggregate privacy budget exceeded for '${pb.table}' (${pb.used}/${pb.limit} per hour).`,
+                });
+                activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text" as const,
+                      text: `PrivacyBudgetExceeded: aggregate query budget exhausted for '${pb.table}' (${pb.used}/${pb.limit} queries/hour).`,
+                    },
+                  ],
+                };
+              }
             }
           }
         }
+
+        const result = await engine.executeQuery(
+          query,
+          grantOf(secCtx),
+          secCtx.principal,
+          { beforeDispatch: guardedDispatch(signal, gate.beforeDispatch), requestId, tenantId: secCtx.tenantId, auditIdentity: agentAuditFields(secCtx) }
+        );
+
+        const response = await deliverResult(result, {
+          secCtx, tool: "execute_analytical_sql", requestId, query,
+          signal,
+        });
+        if ("isError" in response && response.isError) return response;
+        activeMetrics.incRequest("tools/call", "execute_analytical_sql", secCtx.role, "SUCCESS");
+        activeLogger.info({
+          event: "query_executed",
+          requestId,
+          role: secCtx.role,
+          tenantId: secCtx.tenantId,
+          tool: "execute_analytical_sql",
+          status: "SUCCESS",
+          durationMs: Math.round((performance.now() - callStart) * 100) / 100,
+          rowCount: result.rowCount,
+        });
+
+        return response;
+      } catch (err: any) {
+        activeMetrics.incRequest(
+          "tools/call",
+          "execute_analytical_sql",
+          secCtx.role,
+          "ERROR"
+        );
+        activeLogger.warn({
+          event: "query_failed",
+          requestId,
+          role: secCtx.role,
+          tenantId: secCtx.tenantId,
+          tool: "execute_analytical_sql",
+          status: "ERROR",
+          durationMs: Math.round((performance.now() - callStart) * 100) / 100,
+          detail: err.message,
+        });
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `QueryExecutionFailed: ${err.message}`,
+            },
+          ],
+        };
       }
-
-      const result = await engine.executeQuery(
-        query,
-        grantOf(secCtx),
-        secCtx.principal,
-        { beforeDispatch: gate.beforeDispatch, requestId, tenantId: secCtx.tenantId, auditIdentity: agentAuditFields(secCtx) }
-      );
-
-      const response = await deliverResult(result, {
-        secCtx, tool: "execute_analytical_sql", requestId, query,
-        signal: ctx?.request?.raw?.signal ?? ctx?.signal,
-      });
-      if ("isError" in response && response.isError) return response;
-      activeMetrics.incRequest("tools/call", "execute_analytical_sql", secCtx.role, "SUCCESS");
-      activeLogger.info({
-        event: "query_executed",
-        requestId,
-        role: secCtx.role,
-        tenantId: secCtx.tenantId,
-        tool: "execute_analytical_sql",
-        status: "SUCCESS",
-        durationMs: Math.round((performance.now() - callStart) * 100) / 100,
-        rowCount: result.rowCount,
-      });
-
-      return response;
-    } catch (err: any) {
-      activeMetrics.incRequest(
-        "tools/call",
-        "execute_analytical_sql",
-        secCtx.role,
-        "ERROR"
-      );
-      activeLogger.warn({
-        event: "query_failed",
-        requestId,
-        role: secCtx.role,
-        tenantId: secCtx.tenantId,
-        tool: "execute_analytical_sql",
-        status: "ERROR",
-        durationMs: Math.round((performance.now() - callStart) * 100) / 100,
-        detail: err.message,
-      });
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text" as const,
-            text: `QueryExecutionFailed: ${err.message}`,
-          },
-        ],
-      };
-    }
+    });
   }
 
   async function handleGetSecurityAuditLog(
@@ -2387,145 +2393,147 @@ export function createSecureMcpServer(
             requestId
           );
         }
-        if (
-          (agentGrantOf(secCtx) || policy.aggregateOnlyRoles.includes(grantOf(secCtx))) &&
-          !(await templateAllowedForGrant(tmplName, grantOf(secCtx)))
-        ) {
-          return denyToolCall(
-            secCtx,
-            tmplName,
-            `${pre.definition.allowed_roles.join("|")} with a grant covering its tables (agent or aggregate-only limits apply)`,
-            `CALL ${tmplName}`,
-            requestId
-          );
-        }
-
-        const rateCheck = await acquireBudgets(queryRateLimiter, secCtx);
-        if (!rateCheck.allowed) {
-          activeAudit.log({
-            requestId,
-            principal: secCtx.principal,
-            ...auditIdentity(secCtx),
-            tenantId: secCtx.tenantId,
-            tool: tmplName,
-            query: pre.parameterizedSql,
-            status: "BLOCKED_RATE_LIMIT",
-            reason: rateCheck.reason,
-            ruleFired:
-              rateCheck.code === "STORE_UNAVAILABLE"
-                ? "rate_limit_store_unavailable"
-                : "BLOCKED_RATE_LIMIT",
-          });
-          activeMetrics.incRequest(
-            "tools/call",
-            tmplName,
-            secCtx.role,
-            "BLOCKED_RATE_LIMIT"
-          );
-          activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `RateLimitExceeded: ${rateCheck.reason}`,
-              },
-            ],
-          };
-        }
-
-        try {
-          const compiled = (await ensureTemplatesValidated()).get(tmplName);
-          if (!compiled) throw new Error("Template failed startup validation.");
-          const boundValues = bindTemplateParameters(rawArgs, compiled, secCtx);
-          const validateSql = buildDummyValidationSql(pre.definition.sql, pre.definition.parameters, rawArgs);
-          const plan = engine.validate(validateSql, grantOf(secCtx));
-          if (!plan.valid || plan.limitInjected === undefined) {
-            throw new Error(plan.violationReason ?? "Template has no verified row limit.");
+        return admission.run(secCtx.principal, ctx?.request?.raw?.signal ?? ctx?.signal, async (signal) => {
+          if (
+            (agentGrantOf(secCtx) || policy.aggregateOnlyRoles.includes(grantOf(secCtx))) &&
+            !(await templateAllowedForGrant(tmplName, grantOf(secCtx)))
+          ) {
+            return denyToolCall(
+              secCtx,
+              tmplName,
+              `${pre.definition.allowed_roles.join("|")} with a grant covering its tables (agent or aggregate-only limits apply)`,
+              `CALL ${tmplName}`,
+              requestId
+            );
           }
-          const gate = await approvalGate({
-            secCtx, tool: tmplName, sql: compiled.parameterizedSql, validateSql,
-            params: boundValues, rowLimit: plan.limitInjected,
-            approvalId: typeof rawArgs.approval_id === "string" ? rawArgs.approval_id : undefined,
-            requestId,
-          });
-          if (!gate.ok) return gate.response;
-          activeAudit.assertWritable(policy.audit.failClosed);
-          const result = await engine.executeParameterizedQuery(
-            compiled.parameterizedSql,
-            boundValues,
-            grantOf(secCtx),
-            secCtx.principal,
-            tmplName,
-            plan.limitInjected,
-            {
-              requestId,
-              tenantId: secCtx.tenantId,
-              auditIdentity: agentAuditFields(secCtx),
-              beforeDispatch: gate.beforeDispatch,
-              ...(await templateMaskingFor(tmplName, grantOf(secCtx))),
-            }
-          );
 
-          const response = await deliverResult(result, {
-            signal: ctx?.request?.raw?.signal ?? ctx?.signal,
-            secCtx,
-            tool: tmplName,
-            requestId,
-            query: pre.definition.sql,
-          });
-          if ("isError" in response && response.isError) return response;
-          activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
-          activeLogger.info({
-            event: "template_executed",
-            requestId,
-            role: secCtx.role,
-            tenantId: secCtx.tenantId,
-            tool: tmplName,
-            status: "SUCCESS",
-            durationMs: Math.round((performance.now() - callStart) * 100) / 100,
-            rowCount: result.rowCount,
-          });
-
-          return response;
-        } catch (err: any) {
-          if (err instanceof TenantContextRequiredError) {
+          const rateCheck = await acquireBudgets(queryRateLimiter, secCtx);
+          if (!rateCheck.allowed) {
             activeAudit.log({
               requestId,
               principal: secCtx.principal,
               ...auditIdentity(secCtx),
+              tenantId: secCtx.tenantId,
               tool: tmplName,
               query: pre.parameterizedSql,
-              status: "BLOCKED_AUTH",
-              reason: err.message,
+              status: "BLOCKED_RATE_LIMIT",
+              reason: rateCheck.reason,
+              ruleFired:
+                rateCheck.code === "STORE_UNAVAILABLE"
+                  ? "rate_limit_store_unavailable"
+                  : "BLOCKED_RATE_LIMIT",
             });
-            activeMetrics.incBlock(
-              "tenant_isolation",
+            activeMetrics.incRequest(
+              "tools/call",
+              tmplName,
               secCtx.role,
-              "BLOCKED_AUTH"
+              "BLOCKED_RATE_LIMIT"
             );
+            activeMetrics.incBlock("rate_limit", secCtx.role, "BLOCKED_RATE_LIMIT");
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text" as const,
+                  text: `RateLimitExceeded: ${rateCheck.reason}`,
+                },
+              ],
+            };
           }
-          activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "ERROR");
-          activeLogger.warn({
-            event: "template_failed",
-            requestId,
-            role: secCtx.role,
-            tenantId: secCtx.tenantId,
-            tool: tmplName,
-            status: "ERROR",
-            durationMs: Math.round((performance.now() - callStart) * 100) / 100,
-            detail: err.message,
-          });
-          return {
-            isError: true,
-            content: [
+
+          try {
+            const compiled = (await ensureTemplatesValidated()).get(tmplName);
+            if (!compiled) throw new Error("Template failed startup validation.");
+            const boundValues = bindTemplateParameters(rawArgs, compiled, secCtx);
+            const validateSql = buildDummyValidationSql(pre.definition.sql, pre.definition.parameters, rawArgs);
+            const plan = engine.validate(validateSql, grantOf(secCtx));
+            if (!plan.valid || plan.limitInjected === undefined) {
+              throw new Error(plan.violationReason ?? "Template has no verified row limit.");
+            }
+            const gate = await approvalGate({
+              secCtx, tool: tmplName, sql: compiled.parameterizedSql, validateSql,
+              params: boundValues, rowLimit: plan.limitInjected,
+              approvalId: typeof rawArgs.approval_id === "string" ? rawArgs.approval_id : undefined,
+              requestId,
+            });
+            if (!gate.ok) return gate.response;
+            activeAudit.assertWritable(policy.audit.failClosed);
+            const result = await engine.executeParameterizedQuery(
+              compiled.parameterizedSql,
+              boundValues,
+              grantOf(secCtx),
+              secCtx.principal,
+              tmplName,
+              plan.limitInjected,
               {
-                type: "text" as const,
-                text: `TemplateExecutionFailed: ${err.message}`,
-              },
-            ],
-          };
-        }
+                requestId,
+                tenantId: secCtx.tenantId,
+                auditIdentity: agentAuditFields(secCtx),
+                beforeDispatch: guardedDispatch(signal, gate.beforeDispatch),
+                ...(await templateMaskingFor(tmplName, grantOf(secCtx))),
+              }
+            );
+
+            const response = await deliverResult(result, {
+              signal,
+              secCtx,
+              tool: tmplName,
+              requestId,
+              query: pre.definition.sql,
+            });
+            if ("isError" in response && response.isError) return response;
+            activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
+            activeLogger.info({
+              event: "template_executed",
+              requestId,
+              role: secCtx.role,
+              tenantId: secCtx.tenantId,
+              tool: tmplName,
+              status: "SUCCESS",
+              durationMs: Math.round((performance.now() - callStart) * 100) / 100,
+              rowCount: result.rowCount,
+            });
+
+            return response;
+          } catch (err: any) {
+            if (err instanceof TenantContextRequiredError) {
+              activeAudit.log({
+                requestId,
+                principal: secCtx.principal,
+                ...auditIdentity(secCtx),
+                tool: tmplName,
+                query: pre.parameterizedSql,
+                status: "BLOCKED_AUTH",
+                reason: err.message,
+              });
+              activeMetrics.incBlock(
+                "tenant_isolation",
+                secCtx.role,
+                "BLOCKED_AUTH"
+              );
+            }
+            activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "ERROR");
+            activeLogger.warn({
+              event: "template_failed",
+              requestId,
+              role: secCtx.role,
+              tenantId: secCtx.tenantId,
+              tool: tmplName,
+              status: "ERROR",
+              durationMs: Math.round((performance.now() - callStart) * 100) / 100,
+              detail: err.message,
+            });
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text" as const,
+                  text: `TemplateExecutionFailed: ${err.message}`,
+                },
+              ],
+            };
+          }
+        });
       }
     );
   }

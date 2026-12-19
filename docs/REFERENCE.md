@@ -546,6 +546,8 @@ Which roles may read PII is decided by each role's `allow_pii` setting in the po
 
 Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fails closed with `BLOCKED_RATE_LIMIT` [E:CLAIM-044].
 
+**Work limits.** Each process admits up to `work.max_active` SQL and template calls (default 32), with `work.per_principal` limiting each caller (default 8). Retry an overload response after backing off. The caller deadline `work.deadline_ms` defaults to 30000. Cancellation withholds results and keeps capacity reserved until the task settles. Database execution can continue until its own timeout. SQLite and file-policy PostgreSQL reject oversized rows during retrieval using `results.max_bytes`. A driver can still allocate a large field or batch before this check [E:CLAIM-103].
+
 **Shared limits.** Set `rate_limiting.store: redis` and `MCP_SECURE_DB_REDIS_URL` for replicas. The same backend serves approvals, privacy budgets and rate limits. Readiness writes a short-lived key, so a read-only standby fails the probe. During a planned switch, drain requests, confirm replication, fence the old primary, promote the standby and route all replicas to the new writer. Check balances before reopening traffic. Run `pnpm exec tsx scripts/redis-promotion.ts` with Docker to rehearse a synchronized promotion. This drill assumes replication has caught up [E:CLAIM-073] [E:CLAIM-074].
 
 ### 8.5 Audit logging

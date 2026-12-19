@@ -373,6 +373,7 @@ export interface ResolvedPolicy {
     pgPrincipalSetting: string;
   };
   maxResultBytes: number;
+  work: import("../security/query-admission.js").WorkLimits;
   adhocSql: {
     enabled: boolean;
     allowedRoles: string[];
@@ -695,6 +696,7 @@ export function resolvePolicyObject(
       pgPrincipalSetting: doc.tenant_isolation.pg_principal_setting,
     },
     maxResultBytes: doc.results.max_bytes,
+    work: doc.work,
     adhocSql: {
       enabled: doc.adhoc_sql.enabled,
       allowedRoles: [...doc.adhoc_sql.allowed_roles],
@@ -841,6 +843,7 @@ export function buildDefaultDemoPolicy(
       pgPrincipalSetting: "app.principal",
     },
     maxResultBytes: 1024 * 1024,
+    work: { max_active: 32, per_principal: 8, deadline_ms: 30000 },
     adhocSql: {
       enabled: true,
       allowedRoles: ["analyst", "admin"],

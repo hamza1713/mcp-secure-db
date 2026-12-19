@@ -753,7 +753,7 @@ export class PostgresQueryEngine implements QueryEngine {
       const batch = await client.query({ text: "FETCH FORWARD 32 FROM mcp_result", rowMode: "array" });
       for (const row of batch.rows) {
         size += Buffer.byteLength(JSON.stringify(row));
-        if (rows.length >= limit || size > Math.max(this.policy.maxResultBytes * 4, 1024 * 1024)) {
+        if (rows.length >= limit || size > this.policy.maxResultBytes) {
           throw new Error("ResultTooLarge: database result exceeds the retrieval bound.");
         }
         rows.push(row);

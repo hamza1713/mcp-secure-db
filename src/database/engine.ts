@@ -329,6 +329,7 @@ export class SecureDatabaseEngine {
         maxPageCount: this.maxPageCount,
         maxAuthorizerOps: this.maxAuthorizerOps,
         maxRows: activePolicy.adhocSql.maxRows,
+        maxResultBytes: activePolicy.maxResultBytes,
         workerResourceLimits: resourceLimits,
       },
       resourceLimits,
@@ -381,6 +382,10 @@ export class SecureDatabaseEngine {
   }
 
   private acquireSlot(): Promise<WorkerSlot> {
+    if (this.waitQueue.length >= (this.explicitPolicy?.work.max_active ?? 32) ||
+        this.retiringWorkers.size > this.workerPoolSize) {
+      throw new Error("Overloaded: SQLite worker capacity exhausted. Retry later.");
+    }
     const aliveIdle = this.slots.find((s) => !s.busy && s.worker !== null);
     if (aliveIdle) {
       aliveIdle.busy = true;

@@ -11,6 +11,7 @@ it("requires both the dedicated PostgreSQL writer and webhook before releasing S
   writer.password = "audit_fixture_only";
   const policy = resolvePolicyObject({
     version: 1,
+    results: { max_bytes: 4096 },
     engine: { type: "postgres", connection_string_env: "PG_TEST_URL" },
     roles: { analyst: { pg_role: "mcp_support", tables: ["customers"] } },
     templates: [{ name: "customer_ids", description: "Customer IDs", allowed_roles: ["analyst"],
@@ -47,6 +48,9 @@ it("requires both the dedicated PostgreSQL writer and webhook before releasing S
       expect(JSON.parse(result.content[0].text).rows).toHaveLength(1);
     }
     expect(audit.getDriverStats().postgres.written).toBeGreaterThanOrEqual(4);
+    await expect(inst.engine.executeQuery(
+      "SELECT '" + "x".repeat(1500) + "' AS value FROM customers LIMIT 5", "analyst", "a"
+    )).rejects.toThrow(/ResultTooLarge/);
   } finally {
     await inst.closeResources();
     await inst.engine.close();

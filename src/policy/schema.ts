@@ -530,6 +530,11 @@ export const PolicyFileSchema = z
       pg_tenant_setting: "app.tenant_id",
       pg_principal_setting: "app.principal",
     }),
+    work: z.object({
+      max_active: z.number().int().min(1).max(512).default(32),
+      per_principal: z.number().int().min(1).max(512).default(8),
+      deadline_ms: z.number().int().min(100).max(120000).default(30000),
+    }).strict().default({ max_active: 32, per_principal: 8, deadline_ms: 30000 }),
     results: z.object({ max_bytes: z.number().int().positive().max(64 * 1024 * 1024) })
       .strict().default({ max_bytes: 1024 * 1024 }),
     adhoc_sql: AdhocSqlPolicySchema.default({
