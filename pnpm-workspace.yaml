@@ -12,3 +12,5 @@ allowBuilds:
 overrides:
   cross-spawn: 7.1.2
   ws: 8.23.1
+  # GHSA-p4f5-76q4-ffq7, used by mcp-use and Vitest.
+  vite: 8.1.7
