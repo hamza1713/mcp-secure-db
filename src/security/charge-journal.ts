@@ -56,6 +56,17 @@ export class ChargeJournal {
       .run(charge.id, JSON.stringify(charge), Date.now() + 5000).changes === 1);
   }
 
+  // The transport has closed without a write. Commit before any network await,
+  // even if shutdown interrupts the refund or Redis has already lost connectivity.
+  recordRefund(charge: RowCharge) {
+    this.db.prepare("INSERT OR IGNORE INTO intents VALUES (?,?,0)")
+      .run(charge.id, JSON.stringify(charge));
+  }
+
+  acknowledgeRefund(id: string) {
+    this.db.prepare("DELETE FROM intents WHERE id=? AND deadline=0").run(id);
+  }
+
   release(id: string) {
     return this.enqueue(() => this.db.prepare("DELETE FROM intents WHERE id=? AND deadline>?")
       .run(id, Date.now()).changes === 1);
@@ -72,7 +83,7 @@ export class ChargeJournal {
         const charge = JSON.parse(String(row.payload)) as RowCharge;
         await this.cancel(charge);
         if (!this.db.isOpen) return;
-        this.db.prepare("DELETE FROM intents WHERE id=? AND deadline=0").run(charge.id);
+        this.acknowledgeRefund(charge.id);
       }
     } catch {
       process.stderr.write("[mcp-secure-db] Unreleased usage requires reconciliation. Retrying.\n");

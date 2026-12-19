@@ -127,6 +127,7 @@ export class RateLimiter {
   private readonly limits: Record<UserRole, RateLimitTierConfig>;
   private readonly store: RateLimitStore;
   private journal?: ChargeJournal;
+  private openRefundJournal?: () => ChargeJournal;
   private readonly namespace: string;
   private readonly keySecret?: string;
   private readonly commandTimeoutSeconds: number;
@@ -252,6 +253,8 @@ export class RateLimiter {
       const scope = crypto.createHash("sha256").update(namespace).digest("hex").slice(0, 16);
       const store = this.store;
       if (store instanceof RedisRateLimitStore) {
+        this.openRefundJournal = () => this.journal ??=
+          new ChargeJournal(charge => this.cancel(charge), directory, scope);
         this.recoveryTimer = setInterval(() => void this.recover(store), 2000);
         this.recoveryTimer.unref();
         if (!existsSync(path.join(directory, "usage-" + scope + ".db"))) return;
@@ -261,7 +264,12 @@ export class RateLimiter {
     }
   }
 
-  stopJournal() { clearInterval(this.recoveryTimer); this.journal?.close(); }
+  stopJournal() {
+    clearInterval(this.recoveryTimer);
+    this.openRefundJournal = undefined;
+    this.journal?.close();
+    this.journal = undefined;
+  }
 
   async chargeReleasedRows(principal: string, role: UserRole, rows: number,
     agent?: { principal: string; role: UserRole }, signal?: AbortSignal, count = () => {}) {
@@ -281,10 +289,22 @@ export class RateLimiter {
       ? await withTimeout(redis.intent("release", charge), 0.5) === 1
       : !this.journal || await this.journal.release(charge.id);
     const refund = async () => {
+      let persisted = false;
+      if (redis && this.openRefundJournal) {
+        try {
+          this.openRefundJournal().recordRefund(charge);
+          persisted = true;
+        } catch (error) {
+          // Keep trying Redis even if the local volume is full or unavailable.
+          this.storeFailed("refund_journal", error);
+        }
+      }
       if (redis) await withTimeout(redis.intent("prepare", charge), 0.5);
       await this.cancel(charge);
-      if (redis) await withTimeout(redis.intent("remove", charge), 0.5);
-      else await this.journal?.release(charge.id);
+      if (redis) {
+        await withTimeout(redis.intent("remove", charge), 0.5);
+        if (persisted) this.journal?.acknowledgeRefund(charge.id);
+      } else await this.journal?.release(charge.id);
     };
     let result: boolean | undefined;
     for (let attempt = 0; attempt < 2 && !signal?.aborted; attempt++) {
@@ -347,6 +367,7 @@ export class RateLimiter {
   }
 
   async close(): Promise<void> {
+    this.stopJournal();
     await this.store.close();
   }
 }
