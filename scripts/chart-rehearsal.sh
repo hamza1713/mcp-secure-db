@@ -2,6 +2,7 @@
 # For the disposable kind cluster in CI only.
 set -euo pipefail
 [[ "$(kubectl config current-context)" == kind-chart-testing ]]
+trap 'kubectl get pods -o wide; kubectl get endpointslices; kubectl logs rolling-test || true; kubectl logs durable-test || true' ERR
 chart=charts/mcp-secure-db
 image=(--set image.repository=mcp-secure-db --set image.tag=ci --set image.pullPolicy=Never)
 helm install durable "$chart" "${image[@]}" -f "$chart/ci/default-values.yaml" \
@@ -43,6 +44,16 @@ helm install rolling "$chart" "${image[@]}" --set image.tag=previous -f "$chart/
 probe_replicas() {
   local pods
   pods=$(kubectl get pods -l app.kubernetes.io/instance=rolling -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+  local expected targets
+  expected=$(sort <<< "$pods")
+  [[ $(wc -l <<< "$expected") == 2 ]]
+  for attempt in {1..30}; do
+    targets=$(kubectl get endpointslices -l kubernetes.io/service-name=rolling -o json |
+      jq -r '.items[].endpoints[] | select(.conditions.ready) | .targetRef.name' | sort -u)
+    if [[ "$targets" == "$expected" ]]; then break; fi
+    sleep 1
+  done
+  [[ "$targets" == "$expected" ]]
   for pod in $pods; do
     kubectl exec "$pod" -- node -e '
     fetch("http://127.0.0.1:8000/mcp",{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream",authorization:"Bearer ci-only-analyst-key"},
@@ -55,6 +66,7 @@ probe_replicas() {
     if(ids.size<Number(process.argv[1])) throw Error("missing replica receipts")' "$1"
 }
 probe_replicas 2
+helm test rolling
 helm upgrade rolling "$chart" --reuse-values --set image.tag=ci --wait
 kubectl rollout status deployment/rolling --timeout=180s
 probe_replicas 4
