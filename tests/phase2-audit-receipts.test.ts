@@ -8,6 +8,14 @@ import { RateLimiter } from "../src/security/rate-limiter.js";
 import { callTool } from "./helpers/local-oauth.js";
 
 const intent = { principal: "alice", role: "analyst", query: "SELECT 1", rowCount: 1 };
+it("refuses a deployment whose mounted policy omits the declared remote sink", () => {
+  vi.stubEnv("MCP_SECURE_DB_REQUIRED_AUDIT_SINK", "postgres");
+  try {
+    expect(() => createSecureMcpServer()).toThrow(/matching fail-closed/);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 function receipt(body: string, status = 200) {
   return new Response(null, { status, headers: {
     "x-mcp-audit-receipt": createHash("sha256").update(body).digest("hex"),
@@ -69,6 +77,7 @@ it.each(["execute_analytical_sql", "customer_ids"])("withholds %s and charges on
   const charge = vi.spyOn(rateLimiter, "chargeReleasedRows");
   let valid = false;
   vi.stubEnv("MCP_SECURE_DB_AUDIT_WEBHOOK_URL", "https://audit.invalid");
+  vi.stubEnv("MCP_SECURE_DB_REQUIRED_AUDIT_SINK", "webhook");
   const original = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, opts?: RequestInit) => {
     if (String(input) !== "https://audit.invalid") return original(input, opts);

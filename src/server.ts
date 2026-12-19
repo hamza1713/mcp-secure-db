@@ -338,6 +338,14 @@ export function createSecureMcpServer(
       audit: activeAudit,
     });
   const policy = engine.getActivePolicy();
+  const requiredSink = process.env.MCP_SECURE_DB_REQUIRED_AUDIT_SINK?.trim();
+  if (requiredSink === "local") {
+    if (!policy.audit.localJsonl.enabled || process.env.MCP_SECURE_DB_AUDIT_LOCAL_ENABLED?.trim() === "false") {
+      throw new Error("ConfigurationError: deployment requires local audit logging.");
+    }
+  } else if (requiredSink && (!policy.audit.failClosed || !policy.audit.sinks.some(s => s.type === requiredSink))) {
+    throw new Error("ConfigurationError: deployment requires a matching fail-closed audit sink.");
+  }
 
   if (!options.audit) {
     activeAudit.setFailClosed(policy.audit.failClosed);

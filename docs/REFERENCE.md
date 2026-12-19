@@ -559,6 +559,10 @@ Tier values are defined in `src/security/rate-limiter.ts`; exceeding a tier fail
 
 ---
 
+### Kubernetes audit storage
+
+For one writer, set `audit.persistence.enabled=true`. Pod replacement uses Recreate and can interrupt service. Multiple replicas cannot share this claim, even with ReadWriteMany. For rolling updates, configure a remote `audit.sink.type` and enable `audit.fail_closed` with a matching policy sink. The chart checks inline policy and the gateway checks the loaded policy. The default emptyDir does not preserve local records or refund journals across replacement. Supply private durable storage separately if those files must survive pod deletion [E:CLAIM-104].
+
 **Remote audit sinks.** Configure `audit.sinks` in the policy. The PostgreSQL sink uses a separate pool from `MCP_SECURE_DB_AUDIT_DATABASE_URL`. Provision the table through a migration account. Grant the writer schema usage, INSERT and SELECT on `id`. Before enabling strict confirmation, also grant SELECT on `replica_id` and `entry_hash` so the writer can check new records and retries. Keep the query role read-only. See `docker/postgres/init/04-audit.sql` for a disposable fixture [E:CLAIM-101].
 
 **Strict confirmation.** With `audit.fail_closed: true`, both SQL tools check sink health before execution. After preparing a result, the gateway waits up to five seconds for every configured sink to confirm its `RELEASE_INTENT`. A failed confirmation withholds the result without charging rows. A receipt records intent only. Later checks or a disconnect can still stop delivery. Other buffered events can be lost on a crash [E:CLAIM-101].

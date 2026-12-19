@@ -161,6 +161,11 @@ jobs:
             echo "expected the chart to reject a shared ReadWriteOnce audit claim"; exit 1
           fi
           grep -q "ReadWriteOnce" err.txt
+          if helm template t charts/mcp-secure-db -f charts/mcp-secure-db/ci/multi-replica-values.yaml \
+            --set audit.sink.type=webhook > /dev/null 2>err.txt; then
+            echo "expected a missing mandatory webhook in the policy to be rejected"; exit 1
+          fi
+          grep -q "audit.fail_closed" err.txt
 
       - name: Build the gateway image
         run: docker build -t mcp-secure-db:ci .
@@ -177,6 +182,9 @@ jobs:
         run: >
           ct install --config ct.yaml --charts charts/mcp-secure-db
           --helm-extra-set-args "--set=image.repository=mcp-secure-db --set=image.tag=ci --set=image.pullPolicy=Never"
+
+      - name: Verify audit persistence and independent receipts across pod replacement
+        run: bash scripts/chart-rehearsal.sh
 
   load-smoke:
     runs-on: ubuntu-latest

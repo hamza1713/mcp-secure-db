@@ -88,7 +88,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if not (has .Values.audit.sink.type (list "local" "postgres" "webhook")) }}
 {{- fail "audit.sink.type must be \"local\", \"postgres\" or \"webhook\"." }}
 {{- end }}
-{{- if and .Values.audit.persistence.enabled (include "mcp-secure-db.multiReplica" .) (has "ReadWriteOnce" .Values.audit.persistence.accessModes) }}
-{{- fail "audit.persistence with a ReadWriteOnce claim cannot be shared by several replicas. Use one replica or disable this PVC and configure remote delivery in policy." }}
+{{- if and .Values.audit.persistence.enabled (include "mcp-secure-db.multiReplica" .) }}
+{{- fail "A shared audit path cannot have several writers, including ReadWriteOnce and ReadWriteMany claims. Use one replica or configure remote delivery." }}
+{{- end }}
+{{- if and (not .Values.audit.localEnabled) (eq .Values.audit.sink.type "local") }}
+{{- fail "Disabling local audit requires a remote audit.sink.type and a matching fail-closed policy." }}
+{{- end }}
+{{- if and (ne .Values.audit.sink.type "local") .Values.policy.content (not .Values.policy.existingConfigMap) }}
+{{- $policy := fromYaml .Values.policy.content }}
+{{- $audit := default dict $policy.audit }}
+{{- $matched := false }}
+{{- range $sink := $audit.sinks }}
+{{- if eq $sink.type $.Values.audit.sink.type }}{{- $matched = true }}{{- end }}
+{{- end }}
+{{- if not (and $matched $audit.fail_closed) }}
+{{- fail "Inline policy must enable audit.fail_closed and include the declared audit sink." }}
+{{- end }}
 {{- end }}
 {{- end }}

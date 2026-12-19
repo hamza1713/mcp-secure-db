@@ -85,8 +85,8 @@ audit:
   # shipping to a centralized postgres/webhook audit sink.
   localEnabled: true
   sink:
-    # Descriptive only. Configure actual destinations under audit.sinks in the
-    # mounted policy. This value neither enables delivery nor changes PVC access.
+    # Remote types require a matching audit.sinks entry and fail_closed in the
+    # mounted policy. A persistent local path requires a single replica.
     type: local
   persistence:
     # Without persistence the audit file lives in an emptyDir and is lost when
