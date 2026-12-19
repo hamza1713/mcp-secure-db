@@ -95,6 +95,7 @@ export interface AggregatePrivacyOptions {
   epsilon?: number;
   /** Non-aggregate GROUP BY column names (lowercased) excluded from perturbation. */
   groupByColumns?: ReadonlySet<string>;
+  numericTextColumns?: ReadonlySet<string>;
 }
 
 /**
@@ -115,7 +116,27 @@ export function applyAggregatePrivacyPostProcess(
   for (const row of rows) {
     for (const col of columns) {
       if (groupCols.has(col.toLowerCase())) continue;
-      const raw = row[col];
+      let raw = row[col];
+      if (typeof raw === "string" && options.numericTextColumns?.has(col)) {
+        // PostgreSQL sends int8 and numeric in decimal text. Round in integer
+        // units of the original scale, including ties toward positive infinity.
+        if (raw.length > 4096 || !/^-?\d+(?:\.\d+)?$/.test(raw)) {
+          throw new Error("AggregatePrivacyError: unsupported numeric representation.");
+        }
+        const [whole, fraction = ""] = raw.split(".");
+        const units = BigInt(whole + fraction);
+        const scaleFactor = 10n ** BigInt(fraction.length);
+        if (options.noiseMode === "rounding") {
+          const divisor = BigInt(step) * scaleFactor;
+          const remainder = ((units % divisor) + divisor) % divisor;
+          row[col] = String((units - remainder + (remainder * 2n >= divisor ? divisor : 0n)) / scaleFactor);
+          continue;
+        }
+        if (units % scaleFactor !== 0n || !Number.isSafeInteger(Number(raw))) {
+          throw new Error("AggregatePrivacyError: noise cannot safely represent this numeric value.");
+        }
+        raw = Number(raw);
+      }
       if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
       const wasInt = Number.isInteger(raw);
       if (options.noiseMode === "rounding") {

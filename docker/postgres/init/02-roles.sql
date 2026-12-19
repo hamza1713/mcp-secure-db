@@ -65,3 +65,30 @@ GRANT mcp_viewer, mcp_analyst, mcp_admin, mcp_analyst_masked TO mcp_gateway;
 ALTER ROLE mcp_gateway SET default_transaction_read_only = on;
 ALTER ROLE mcp_gateway SET statement_timeout = '3000ms';
 ALTER ROLE mcp_gateway SET idle_in_transaction_session_timeout = '5000ms';
+-- Dedicated readers for policies with different database grants.
+CREATE ROLE mcp_support NOLOGIN;
+CREATE ROLE mcp_reports NOLOGIN;
+CREATE ROLE mcp_reports_admin NOLOGIN;
+CREATE ROLE mcp_full NOLOGIN;
+CREATE ROLE mcp_view_owner NOLOGIN;
+GRANT USAGE ON SCHEMA public TO mcp_support, mcp_reports, mcp_reports_admin, mcp_full, mcp_view_owner;
+GRANT SELECT (id, name, plan, created_at) ON customers TO mcp_support;
+GRANT SELECT ON customers, api_usage TO mcp_full;
+GRANT SELECT ON customers TO mcp_view_owner;
+ALTER VIEW mcp_masked_mcp_analyst_masked.customers OWNER TO mcp_view_owner;
+GRANT mcp_support, mcp_reports, mcp_reports_admin, mcp_full TO mcp_gateway;
+DO $registration$
+DECLARE r text;
+BEGIN
+  FOREACH r IN ARRAY ARRAY['mcp_viewer','mcp_analyst','mcp_admin','mcp_analyst_masked',
+    'mcp_support','mcp_reports','mcp_reports_admin','mcp_full','mcp_view_owner']
+  LOOP
+    EXECUTE format('COMMENT ON ROLE %I IS %L',r,'mcp-secure-db:'||current_database()||':mcp_gateway');
+  END LOOP;
+END $registration$;
+DO $seal$
+BEGIN
+  PERFORM set_config('search_path','pg_catalog',true);
+  EXECUTE format('COMMENT ON VIEW mcp_masked_mcp_analyst_masked.customers IS %L',
+    'mcp-view:'||md5(pg_get_viewdef('mcp_masked_mcp_analyst_masked.customers'::regclass)));
+END $seal$;

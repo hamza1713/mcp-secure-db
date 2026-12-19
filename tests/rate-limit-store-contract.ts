@@ -32,6 +32,20 @@ export function describeStoreContract(
       await store?.close();
     });
 
+    it("charges both budgets or neither and deduplicates lost replies", async () => {
+      const user = limiter.keyFor("person");
+      const agent = user + "/" + limiter.keyFor("agent");
+      const c = { id: "delivery", rows: 4, budgets: [{ key: user, limit: 5 }, { key: agent, limit: 4 }] };
+      expect(await store.chargeIfFits!(c)).toBe(true);
+      expect(await store.chargeIfFits!(c)).toBe(true);
+      expect(await store.chargeIfFits!({ ...c, id: "next", rows: 1 })).toBe(false);
+      expect(await store.chargeIfFits!({ ...c, id: "last", budgets: c.budgets.slice(0, 1), rows: 1 })).toBe(true);
+      expect(await store.chargeIfFits!(c, true)).toBe(false);
+      expect(await store.chargeIfFits!(c, true)).toBe(false);
+      expect(await store.chargeIfFits!(c)).toBe(false);
+      expect(await store.chargeIfFits!({ ...c, id: "replacement" })).toBe(true);
+    });
+
     it("denies a role with no allowance without touching the store", async () => {
       const res = await limiter.acquire("anon", "unauthenticated");
       expect(res.allowed).toBe(false);

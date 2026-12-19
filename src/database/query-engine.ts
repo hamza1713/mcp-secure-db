@@ -19,6 +19,7 @@ import {
 } from "./postgres-adapter.js";
 
 export interface ExecutionContextOptions {
+  beforeDispatch?: () => Promise<void>;
   requestId?: string;
   tenantId?: string;
   /**
@@ -81,6 +82,8 @@ export interface PgPoolStats {
 export interface QueryEngine {
   init(): Promise<void>;
   healthCheck(): Promise<boolean>;
+  verifyAccess?(role: UserRole): Promise<void>;
+  accessState?(): "verified" | "restricted" | "blocked";
   getActivePolicy(): ResolvedPolicy;
   getPoolStats?(): SqliteWorkerPoolStats;
   /** PostgreSQL connection pool usage (PostgreSQL engine only). */

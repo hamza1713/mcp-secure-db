@@ -1,5 +1,6 @@
 import pg from "pg";
 import crypto from "node:crypto";
+import { checkedResult } from "./security/result-release.js";
 import { MCPServer } from "mcp-use";
 import { z } from "zod";
 import {
@@ -41,9 +42,7 @@ import {
   type PrivacyBudgetStore,
 } from "./security/privacy-budget.js";
 import {
-  getApprovalLinkSecret,
   registerApprovalHttpRoutes,
-  signApprovalLinkToken,
 } from "./security/approval-ui.js";
 import { newDataBoundary, redactFindings, scanResult } from "./security/injection-scanner.js";
 import { VERSION } from "./version.js";
@@ -271,9 +270,9 @@ function rateLimitStoreForPolicy(policy: ResolvedPolicy): RateLimitStore | undef
  * Approvals live in Redis when the policy shares rate limits through Redis
  * (so every replica sees the same approvals), otherwise in memory.
  */
-function approvalStoreForPolicy(policy: ResolvedPolicy): ApprovalStore {
+function approvalStoreForPolicy(policy: ResolvedPolicy, shared: boolean): ApprovalStore {
   const url = process.env.MCP_SECURE_DB_REDIS_URL?.trim();
-  if (policy.rateLimiting.store === "redis" && url) {
+  if (shared && url) {
     return new RedisApprovalStore({ url, keyPrefix: policy.rateLimiting.keyPrefix });
   }
   return new MemoryApprovalStore();
@@ -386,13 +385,19 @@ export function createSecureMcpServer(
   const inflight = new InflightTracker();
 
   const rateLimitStore = options.rateLimitStore ?? rateLimitStoreForPolicy(policy);
+  const shared = rateLimitStore?.kind === "redis";
+  if ((policy.rateLimiting.store === "redis" && !shared) ||
+      (shared && !process.env.MCP_SECURE_DB_REDIS_URL?.trim() &&
+        (policy.approvals.enabled || policy.aggregates?.privacyBudgetPerHour !== undefined))) {
+    throw new Error("ConfigurationError: shared accounting, approvals and privacy require Redis.");
+  }
   const approvalStore: ApprovalStore | undefined = policy.approvals.enabled
-    ? (options.approvalStore ?? approvalStoreForPolicy(policy))
+    ? (options.approvalStore ?? approvalStoreForPolicy(policy, shared))
     : undefined;
   const privacyBudgetStore: PrivacyBudgetStore | undefined =
     options.privacyBudgetStore ??
     (policy.aggregates?.privacyBudgetPerHour !== undefined
-      ? policy.rateLimiting.store === "redis" && process.env.MCP_SECURE_DB_REDIS_URL?.trim()
+      ? shared && process.env.MCP_SECURE_DB_REDIS_URL?.trim()
         ? new RedisPrivacyBudgetStore({
             url: process.env.MCP_SECURE_DB_REDIS_URL.trim(),
             keyPrefix: policy.rateLimiting.keyPrefix,
@@ -424,6 +429,8 @@ export function createSecureMcpServer(
     (policy.mode === "file" || rateLimitStore
       ? new RateLimiter(policy.rateLimits, limiterOptions("query"))
       : defaultRateLimiter);
+  if (shared) queryRateLimiter.startJournal(process.env.MCP_SECURE_DB_USAGE_DIR ?? "data",
+    policy.rateLimiting.keyPrefix);
   const dryRunRateLimiter =
     options.validationLimiter ??
     (policy.mode === "file" || rateLimitStore
@@ -709,6 +716,10 @@ export function createSecureMcpServer(
             policy.agentIdentity
           )
         : { actChain: [], standalone: false };
+    const payload = oauth?.payload as Record<string, unknown> | undefined;
+    if (base.authSource === "oauth" && typeof payload?.sub === "string" && payload.sub.trim() && typeof payload.iss === "string") {
+      base.subject = crypto.createHash("sha256").update(JSON.stringify([payload.iss, payload.sub])).digest("hex");
+    }
     return applyAgentPolicy(base, policy, {
       claims,
       untrusted: readUntrustedClientInfo(ctx),
@@ -734,13 +745,7 @@ export function createSecureMcpServer(
     const user = await limiter.acquire(secCtx.principal, secCtx.role);
     const agentKey = agentBudgetKey(secCtx);
     if (!user.allowed || !agentKey) return user;
-    return limiter.acquire(agentKey, grantOf(secCtx));
-  }
-
-  async function recordRowBudgets(limiter: RateLimiter, secCtx: SecurityContext, rows: number) {
-    await limiter.recordRows(secCtx.principal, rows);
-    const agentKey = agentBudgetKey(secCtx);
-    if (agentKey) await limiter.recordRows(agentKey, rows);
+    return limiter.acquire(agentKey, grantOf(secCtx), secCtx.principal);
   }
 
   /** Agent details for audit entries, kept apart from the base role. */
@@ -803,7 +808,7 @@ export function createSecureMcpServer(
     };
   }
 
-  type GateResult = { ok: true } | { ok: false; response: any };
+  type GateResult = { ok: true; beforeDispatch?: () => Promise<void> } | { ok: false; response: any };
 
   let engineReady: Promise<void> | null = null;
   /** Initializes the engine and durable audit sink drivers once (retried after a failure). */
@@ -863,7 +868,7 @@ export function createSecureMcpServer(
 
     if (!agentId) {
       const bg = await approvalStore.getBreakGlass(secCtx.principal, now);
-      if (bg) {
+      if (bg && match.level === "confirm") {
         activeAudit.log({
           ...auditBase,
           status: "BREAK_GLASS",
@@ -882,7 +887,8 @@ export function createSecureMcpServer(
     const binding = bindingHash({
       tool,
       sql: args.sql,
-      params: args.params,
+      params: [args.params, secCtx.subject, validation.limitInjected, validation.sanitizedQuery,
+        policy.grants[grantOf(secCtx)].policy, policy.approvals.rules, policy.pii.transforms, policy.aggregates],
       principal: secCtx.principal,
       agentId,
       tenantId: secCtx.tenantId,
@@ -928,15 +934,14 @@ export function createSecureMcpServer(
           }),
         };
       }
-      const consumed = await approvalStore.consume(id, binding, now, rec.level === "confirm");
-      if (!consumed) return invalid("The approval could not be used (already used or expired).", id);
-      activeAudit.log({
-        ...auditBase,
-        status: "APPROVED",
-        ruleFired: `approval:${rec.rules.join(",")}`,
-        reason: `Ran with ${rec.level} approval ${id}${rec.decidedBy ? ` from ${rec.decidedBy}` : " (confirmed by the caller)"}.`,
-      });
-      return { ok: true };
+      return { ok: true, beforeDispatch: async () => {
+        const consumed = await approvalStore.consume(id, binding, clock(), rec.level === "confirm");
+        if (!consumed) throw new Error("ApprovalInvalid: already used or expired.");
+        activeAudit.log({
+          ...auditBase, status: "APPROVED", ruleFired: "approval:" + rec.rules.join(","),
+          reason: `Authorized dispatch using ${rec.level} approval ${id}.`,
+        });
+      } };
     }
 
     const record: ApprovalRecord = {
@@ -948,6 +953,7 @@ export function createSecureMcpServer(
       queryPreview: redactSensitiveLiterals(args.sql).slice(0, 500),
       binding,
       requester: {
+        subject: secCtx.subject,
         principal: secCtx.principal,
         baseRole: secCtx.role,
         ...(agentId ? { agentId } : {}),
@@ -969,24 +975,8 @@ export function createSecureMcpServer(
       { level: match.level }
     );
     if (policy.approvals.notifyOnPending && match.level !== "confirm") {
-      const secret = !oauthProvider && policy.approvals.allowNonOauthApprovers ? getApprovalLinkSecret() : undefined;
-      const baseUrl = policy.approvals.publicBaseUrl ?? "";
-      const magicToken = secret
-        ? signApprovalLinkToken(
-            {
-              approvalId: record.id,
-              exp: Math.floor(now / 1000) + policy.approvals.magicLinkTtlSeconds,
-            },
-            secret
-          )
-        : undefined;
-      const approvalPath = magicToken
-        ? `/approvals?id=${encodeURIComponent(record.id)}&token=${encodeURIComponent(magicToken)}`
-        : `/approvals?id=${encodeURIComponent(record.id)}`;
-      const link = approvalUrl(record.id) ??
-        (!oauthProvider && policy.approvals.allowNonOauthApprovers
-          ? `${baseUrl}${approvalPath}`
-          : null);
+      const link = approvalUrl(record.id) ?? (policy.approvals.publicBaseUrl
+        ? policy.approvals.publicBaseUrl + "/approvals?id=" + encodeURIComponent(record.id) : null);
       void sendAlert({
         event: approvalPage ? "approval_requested" : "pending_approval",
         principal: secCtx.principal,
@@ -1030,6 +1020,10 @@ export function createSecureMcpServer(
     if (secCtx.authSource === "oauth") {
       const oauth = ctx?.auth ? normalizeOAuthContext(ctx.auth) : null;
       const payload = (oauth?.payload ?? {}) as Record<string, unknown>;
+      if (!secCtx.subject || payload.gty === "client-credentials" ||
+          String(payload.preferred_username ?? "").startsWith("service-account-")) {
+        return "Approvals require a named human subject.";
+      }
       if (payload.act !== undefined) {
         return "Approvals and break-glass cannot be used through a delegated token.";
       }
@@ -1040,20 +1034,17 @@ export function createSecureMcpServer(
             ? payload.client_id
             : oauth?.clientId;
       const allowed = policy.approvals.approverClients;
-      if (allowed.length > 0 && !(typeof client === "string" && allowed.includes(client))) {
+      if (!(typeof client === "string" && allowed.includes(client))) {
         return `Use an approver app (${allowed.join(", ")}), not '${client ?? "unknown"}'.`;
       }
       const authTime = Number(payload.auth_time);
-      if (!Number.isFinite(authTime)) return "The token has no auth_time; sign in again from an approver app.";
+      if (!Number.isFinite(authTime) || authTime > clock() / 1000 + 30) return "The token has no auth_time; sign in again from an approver app.";
       if (clock() / 1000 - authTime > policy.approvals.maxAuthAgeSeconds) {
         return `Sign in again: this needs a sign-in within the last ${policy.approvals.maxAuthAgeSeconds} seconds.`;
       }
       return null;
     }
-    if (!policy.approvals.allowNonOauthApprovers) {
-      return "This needs an OAuth sign-in (approvals.allow_non_oauth_approvers is off).";
-    }
-    return null;
+    return "This needs an OAuth sign-in.";
   }
 
   function canApproveGrant(secCtx: SecurityContext): boolean {
@@ -1061,10 +1052,14 @@ export function createSecureMcpServer(
     return !!g && !g.agentId && g.policy.canApprove;
   }
 
-  function sameTenantOrBypass(secCtx: SecurityContext, tenantId?: string): boolean {
-    if (!tenantId) return true;
-    if (secCtx.tenantId === tenantId) return true;
-    return policy.tenantBypassRoles.includes(grantOf(secCtx));
+  function sameTenant(secCtx: SecurityContext, request: ApprovalRecord): boolean {
+    const tenant = request.requester.tenantId;
+    return tenant === secCtx.tenantId && (!!tenant || request.level !== "second_person");
+  }
+
+  function ownsRequest(secCtx: SecurityContext, record: ApprovalRecord) {
+    return record.requester.principal === secCtx.principal &&
+      record.requester.subject === secCtx.subject && record.requester.tenantId === secCtx.tenantId;
   }
 
   const publicRecord = (r: ApprovalRecord) => ({
@@ -1091,16 +1086,9 @@ export function createSecureMcpServer(
     if (!approvalStore || !rbac.canAccessTool(grantOf(secCtx), "list_pending_approvals")) {
       return denyToolCall(secCtx, "list_pending_approvals", "a person (not an agent)", "CALL list_pending_approvals");
     }
-    const approver = canApproveGrant(secCtx);
-    const all = await approvalStore.listPending(clock(), Math.min(Math.max(1, limit), 100) * 4);
-    const visible = all
-      .filter((r) =>
-        approver
-          ? sameTenantOrBypass(secCtx, r.requester.tenantId)
-          : r.requester.principal === secCtx.principal
-      )
-      .slice(0, limit)
-      .map(publicRecord);
+    const approver = canApproveGrant(secCtx) && !approverProblem(secCtx, ctx);
+    const visible = (await approvalStore.listPending(clock(), Math.min(Math.max(1, limit), 100),
+      r => ownsRequest(secCtx, r) || (approver && sameTenant(secCtx, r)))).map(publicRecord);
     return toolText({ pending: visible, can_approve_others: approver });
   }
 
@@ -1118,7 +1106,7 @@ export function createSecureMcpServer(
     const now = clock();
     const rec = await approvalStore.get(approval_id);
     if (!rec) return toolText(`ApprovalInvalid: unknown approval id '${approval_id}'.`, true);
-    const isRequester = rec.requester.principal === secCtx.principal;
+    const isRequester = ownsRequest(secCtx, rec);
     const refuse = (why: string) => {
       activeAudit.log({
         requestId,
@@ -1139,13 +1127,14 @@ export function createSecureMcpServer(
     if (!cancelling) {
       const problem = approverProblem(secCtx, ctx);
       if (problem) return refuse(problem);
-      if (!sameTenantOrBypass(secCtx, rec.requester.tenantId)) {
+      if (!sameTenant(secCtx, rec)) {
         return refuse("The request belongs to another tenant.");
       }
       const approver = canApproveGrant(secCtx);
       if (decision === "approved") {
         if (rec.level === "second_person") {
-          if (isRequester) return refuse("Self-approval is not allowed: a second person must approve.");
+          if (!rec.requester.subject || rec.requester.subject === secCtx.subject ||
+              rec.requester.principal === secCtx.principal) return refuse("Self-approval is not allowed: a second person must approve.");
           if (!approver) return refuse("Your role cannot approve other people's queries (can_approve).");
         } else if (!isRequester && !approver) {
           return refuse("Only the requester or a person with approval rights can approve this.");
@@ -1283,9 +1272,9 @@ export function createSecureMcpServer(
    * injection (flag, redact or block per policy) and wrap the rows in fresh
    * random boundary markers.
    */
-  function deliverResult(
+  async function deliverResult(
     result: Awaited<ReturnType<QueryEngine["executeQuery"]>>,
-    ctx: { secCtx: SecurityContext; tool: string; requestId: string; query: string }
+    ctx: { secCtx: SecurityContext; tool: string; requestId: string; query: string; signal?: AbortSignal }
   ) {
     const { mode, boundaryMarkers } = policy.injectionScan;
     const findings = mode === "off" ? [] : scanResult(result.columns, result.rows);
@@ -1351,7 +1340,13 @@ export function createSecureMcpServer(
           }
         : {}),
     };
-    return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
+    const response = checkedResult(payload, policy.maxResultBytes);
+    await engine.verifyAccess?.(grantOf(ctx.secCtx));
+    const agent = agentBudgetKey(ctx.secCtx);
+    await queryRateLimiter.chargeReleasedRows(ctx.secCtx.principal, ctx.secCtx.role, rows.length,
+      agent ? { principal: agent, role: grantOf(ctx.secCtx) } : undefined, ctx.signal,
+      () => activeMetrics.addRowsReturned(grantOf(ctx.secCtx), ctx.tool, rows.length));
+    return response;
   }
 
   /** Resolves each call's identity once; middleware and handlers share the answer. */
@@ -1488,7 +1483,7 @@ export function createSecureMcpServer(
     const poolStats = engine.getPoolStats?.() ?? engine.getPgPoolStats?.();
     return c.json(
       {
-        status: ready ? "ready" : "not_ready",
+        status: ready ? (engine.accessState?.() === "restricted" ? "degraded" : "ready") : "not_ready",
         service: "mcp-secure-db",
         engine: policy.engine.type,
         rateLimitStore: {
@@ -1754,6 +1749,7 @@ export function createSecureMcpServer(
       await ensureEngineReady();
     }
 
+    await engine.verifyAccess?.(grantOf(secCtx));
     const tables = engine.getTables(grantOf(secCtx));
     return {
       content: [
@@ -1791,6 +1787,7 @@ export function createSecureMcpServer(
       await ensureEngineReady();
     }
 
+    await engine.verifyAccess?.(grantOf(secCtx));
     const schema = engine.getTableSchema(table_name, grantOf(secCtx));
     if (!schema) {
       return {
@@ -1868,6 +1865,7 @@ export function createSecureMcpServer(
     }
 
     const valStart = performance.now();
+    await engine.verifyAccess?.(grantOf(secCtx));
     const validation = engine.validate(query, grantOf(secCtx));
     activeMetrics.observeValidationDurationMs(performance.now() - valStart);
     activeMetrics.incRequest(
@@ -2026,10 +2024,9 @@ export function createSecureMcpServer(
         query,
         grantOf(secCtx),
         secCtx.principal,
-        { requestId, tenantId: secCtx.tenantId, auditIdentity: agentAuditFields(secCtx) }
+        { beforeDispatch: gate.beforeDispatch, requestId, tenantId: secCtx.tenantId, auditIdentity: agentAuditFields(secCtx) }
       );
 
-      await recordRowBudgets(queryRateLimiter, secCtx, result.rowCount);
       activeMetrics.incRequest(
         "tools/call",
         "execute_analytical_sql",
@@ -2047,7 +2044,7 @@ export function createSecureMcpServer(
         rowCount: result.rowCount,
       });
 
-      return deliverResult(result, { secCtx, tool: "execute_analytical_sql", requestId, query });
+      return await deliverResult(result, { secCtx, tool: "execute_analytical_sql", requestId, query, signal: ctx?.request?.raw?.signal ?? ctx?.signal });
     } catch (err: any) {
       activeMetrics.incRequest(
         "tools/call",
@@ -2151,6 +2148,7 @@ export function createSecureMcpServer(
       await ensureEngineReady();
     }
 
+    await engine.verifyAccess?.(grantOf(secCtx));
     const filteredCatalog = engine.getFilteredCatalog(grantOf(secCtx));
     return {
       contents: [
@@ -2299,7 +2297,7 @@ export function createSecureMcpServer(
   // ==========================================
   if (policy.approvals.enabled && approvalStore) {
     registerApprovalHttpRoutes({
-      mountConsole: !approvalPage && !oauthProvider && policy.approvals.allowNonOauthApprovers,
+      mountConsole: false,
       server,
       policy,
       oauthProvider,
@@ -2433,28 +2431,22 @@ export function createSecureMcpServer(
           };
         }
 
-        const declaredParams: Record<string, unknown> = {};
-        for (const name of Object.keys(pre.definition.parameters).sort()) {
-          if (Object.hasOwn(rawArgs, name)) declaredParams[name] = rawArgs[name];
-        }
-        const gate = await approvalGate({
-          secCtx,
-          tool: tmplName,
-          sql: pre.definition.sql,
-          validateSql: buildDummyValidationSql(pre.definition.sql, pre.definition.parameters),
-          params: declaredParams,
-          approvalId: typeof rawArgs.approval_id === "string" ? rawArgs.approval_id : undefined,
-          requestId,
-        });
-        if (!gate.ok) return gate.response;
-
         try {
-          const validatedMap = await ensureTemplatesValidated();
-          const compiled = validatedMap.get(tmplName);
-          if (!compiled) {
-            throw new Error(`Template '${tmplName}' failed startup validation.`);
-          }
+          const compiled = (await ensureTemplatesValidated()).get(tmplName);
+          if (!compiled) throw new Error("Template failed startup validation.");
           const boundValues = bindTemplateParameters(rawArgs, compiled, secCtx);
+          const validateSql = buildDummyValidationSql(pre.definition.sql, pre.definition.parameters, rawArgs);
+          const plan = engine.validate(validateSql, grantOf(secCtx));
+          if (!plan.valid || plan.limitInjected === undefined) {
+            throw new Error(plan.violationReason ?? "Template has no verified row limit.");
+          }
+          const gate = await approvalGate({
+            secCtx, tool: tmplName, sql: compiled.parameterizedSql, validateSql,
+            params: boundValues, rowLimit: plan.limitInjected,
+            approvalId: typeof rawArgs.approval_id === "string" ? rawArgs.approval_id : undefined,
+            requestId,
+          });
+          if (!gate.ok) return gate.response;
           activeAudit.assertWritable();
           const result = await engine.executeParameterizedQuery(
             compiled.parameterizedSql,
@@ -2462,16 +2454,16 @@ export function createSecureMcpServer(
             grantOf(secCtx),
             secCtx.principal,
             tmplName,
-            compiled.limitApplied,
+            plan.limitInjected,
             {
               requestId,
               tenantId: secCtx.tenantId,
               auditIdentity: agentAuditFields(secCtx),
+              beforeDispatch: gate.beforeDispatch,
               ...(await templateMaskingFor(tmplName, grantOf(secCtx))),
             }
           );
 
-          await recordRowBudgets(queryRateLimiter, secCtx, result.rowCount);
           activeMetrics.incRequest("tools/call", tmplName, secCtx.role, "SUCCESS");
           activeLogger.info({
             event: "template_executed",
@@ -2484,7 +2476,8 @@ export function createSecureMcpServer(
             rowCount: result.rowCount,
           });
 
-          return deliverResult(result, {
+          return await deliverResult(result, {
+            signal: ctx?.request?.raw?.signal ?? ctx?.signal,
             secCtx,
             tool: tmplName,
             requestId,
@@ -2630,6 +2623,7 @@ Verify that blocked attempts are recorded in the audit log.`,
       await activeAudit.closeDrivers();
       await Promise.all(auditPools.map((pool) => pool.end()));
       for (const detach of detachAuditDrivers) detach();
+      queryRateLimiter.stopJournal();
       await rateLimitStore?.close();
       await approvalStore?.close();
       await privacyBudgetStore?.close();

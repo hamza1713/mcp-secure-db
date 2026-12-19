@@ -695,6 +695,7 @@ export class SQLValidator {
       terminalSelect = terminalSelect._next;
     }
 
+    const defaultLimitApplied = !terminalSelect.limit?.value?.length;
     let limitApplied: number;
     try {
       limitApplied = this.enforceLimitClause(terminalSelect, true);
@@ -729,6 +730,7 @@ export class SQLValidator {
       columnsAccessed: [...state.columnsAccessed],
       functionsUsed: [...state.functionsUsed],
       limitInjected: limitApplied,
+      defaultLimitApplied,
       ...(state.transformed.length > 0
         ? {
             transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o),
@@ -904,8 +906,7 @@ export class SQLValidator {
         "LIMIT"
       );
       if (parsedLimit > this.maxRows) {
-        values[0].value = this.maxRows;
-        return this.maxRows;
+        throw new Error(`LIMIT exceeds maximum allowed limit of ${this.maxRows}.`);
       }
       return parsedLimit;
     }
@@ -928,8 +929,7 @@ export class SQLValidator {
           );
         }
         if (parsedCount > this.maxRows) {
-          values[1].value = this.maxRows;
-          return this.maxRows;
+          throw new Error(`LIMIT exceeds maximum allowed limit of ${this.maxRows}.`);
         }
         return parsedCount;
       }
@@ -950,8 +950,7 @@ export class SQLValidator {
           );
         }
         if (parsedCount > this.maxRows) {
-          values[0].value = this.maxRows;
-          return this.maxRows;
+          throw new Error(`LIMIT exceeds maximum allowed limit of ${this.maxRows}.`);
         }
         return parsedCount;
       }

@@ -18,8 +18,8 @@ describe("Live PostgreSQL RLS tenant isolation", () => {
         tenant_isolation: { enabled: true, require_tenant_id: true },
         roles: {
           public_viewer: { tables: [] },
-          analyst: { tables: ["tenant_reports"] },
-          admin: { tables: ["tenant_reports"], bypass_tenant_requirement: true },
+          analyst: { pg_role: "mcp_reports", tables: ["tenant_reports"] },
+          admin: { pg_role: "mcp_reports_admin", tables: ["tenant_reports"], bypass_tenant_requirement: true },
         },
       },
       process.cwd()
@@ -28,7 +28,7 @@ describe("Live PostgreSQL RLS tenant isolation", () => {
       connectionString: process.env.PG_TEST_URL!,
       roleTableAllowlist: policy.roleAllowedTables,
       policy,
-      maxConnections: 3,
+      maxConnections: 1,
     });
     await engine.init();
   });
@@ -53,6 +53,21 @@ describe("Live PostgreSQL RLS tenant isolation", () => {
       { tenantId: "tenant_globex" }
     );
     expect(globex.rows.map((r) => r.tenant_id)).toEqual(["tenant_globex", "tenant_globex"]);
+  });
+
+  it("keeps the dispatch permit through a setup failure and scopes a reused template connection", async () => {
+    let dispatched = 0;
+    const beforeDispatch = async () => { dispatched++; };
+    const run = (tenantId?: string) => engine.executeParameterizedQuery(
+      "SELECT tenant_id FROM tenant_reports WHERE id >= $1 ORDER BY id LIMIT 4",
+      [1], "analyst", "fixture", "tenant_template", 4, { tenantId, beforeDispatch }
+    );
+    await expect(run()).rejects.toThrow(/tenant/i);
+    expect(dispatched).toBe(0);
+    for (const tenant of ["tenant_acme", "tenant_globex", "tenant_acme"]) {
+      expect((await run(tenant)).rows.map(row => row.tenant_id)).toEqual([tenant, tenant]);
+    }
+    expect(dispatched).toBe(3);
   });
 
   it("a filter on another tenant's id still returns nothing for the caller", async () => {

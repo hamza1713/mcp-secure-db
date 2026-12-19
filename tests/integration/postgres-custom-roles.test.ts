@@ -14,8 +14,8 @@ function engineFor(customPgRole: string) {
       adhoc_sql: { allowed_roles: ["analyst", "admin", "support_agent"] },
       roles: {
         public_viewer: { tables: [] },
-        analyst: { tables: ["customers"] },
-        admin: { tables: ["customers"] },
+        analyst: { tables: [] },
+        admin: { tables: [] },
         // Custom role mapped onto the existing least-privilege analyst DB role
         support_agent: { tables: ["customers"], pg_role: customPgRole },
       },
@@ -32,7 +32,7 @@ function engineFor(customPgRole: string) {
 
 describe("Live PostgreSQL custom roles", () => {
   it("runs a custom role's queries under its pg_role, with database grants still enforced", async () => {
-    const engine = engineFor("mcp_analyst");
+    const engine = engineFor("mcp_support");
     try {
       await engine.init();
       const res = await engine.executeQuery(
@@ -44,7 +44,7 @@ describe("Live PostgreSQL custom roles", () => {
 
       // The transaction switches to the custom role's pg_role
       expect(engine.buildSessionInitSql("support_agent")).toContain(
-        "SET LOCAL ROLE mcp_analyst"
+        "SET LOCAL ROLE mcp_support"
       );
     } finally {
       await engine.close();

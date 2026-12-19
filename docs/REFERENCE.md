@@ -501,7 +501,7 @@ The `untrustedData` envelope is described by [E:CLAIM-046].
 | Table allowlist | Per-role; admin-only tables hidden from other roles [E:CLAIM-016] |
 | PII columns | Recursive AST traversal across CTEs, subqueries, unions, expressions, predicates [E:CLAIM-020] |
 | Join policy | Rejects `CROSS JOIN`, `NATURAL JOIN`, comma joins, and constant or self-equal `ON` conditions [E:CLAIM-019] |
-| Row bounds | Injects `LIMIT 100` when omitted; clamps larger terminal limits to `1000` [E:CLAIM-007] |
+| Row bounds | Applies `LIMIT 100` when omitted and rejects limits above `1000` [E:CLAIM-007] |
 | Complexity caps | Maximum SQL length, AST depth, CTE count, join count, compound selects, and function arguments are bounded in `src/security/policy.ts` |
 
 Permitted SQLite functions (`ALLOWED_FUNCTIONS`): `abs`, `avg`, `coalesce`, `count`, `date`, `datetime`, `ifnull`, `iif`, `julianday`, `length`, `like`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `strftime`, `substr`, `substring`, `sum`, `time`, `total`, `trim`, `typeof`, `upper` [E:CLAIM-018]. A separate PostgreSQL allowlist (`ALLOWED_FUNCTIONS_POSTGRES`) rejects administrative functions [E:CLAIM-049].
@@ -946,7 +946,7 @@ End-to-end latency also includes worker IPC, SQLite execution, result scanning, 
 - **`node:sqlite` experimental status:** Built-in `node:sqlite` emits an `ExperimentalWarning` in Node.js and may evolve across Node releases.
 - **SQLite worker pool scope:** SQLite runs in a small read-only worker pool (`engine.worker_pool_size` 1–8) [E:CLAIM-063]. For concurrent multi-tenant workloads use the PostgreSQL engine [E:CLAIM-050].
 - **Per-process rate limits by default:** Without the Redis store, rate limits and row budgets live in process memory, reset on restart, and are not shared across replicas; use `rate_limiting.store: redis` for multi-replica deployments [E:CLAIM-073].
-- **Row budget overshoot:** The row budget is checked before a query runs and charged afterwards, so a single query can exceed the remaining budget by up to its row cap.
+- **Hourly allowance.** The gateway charges the whole checked result before MCP handoff and withholds it if accounting fails [E:CLAIM-044] [E:CLAIM-074].
 - **Demo dataset scope:** Default execution runs against 4 seeded in-memory SQLite tables [E:CLAIM-009] and is not evidence of production behavior against external cloud data warehouses.
 - **Static demo tokens:** The `token-*-demo` credentials are for local testing only. Use verified OAuth in any shared deployment [E:CLAIM-013].
 - **In-memory audit buffer durability:** The 100-entry ring buffer is an in-memory debugging cache and is not durable across process restarts [E:CLAIM-027]. A persistent append-only log is written to `data/audit.jsonl` [E:CLAIM-045].

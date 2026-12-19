@@ -15,7 +15,15 @@ export type StoreConsumeResult =
   | { allowed: true; queriesUsed: number; rowsUsed: number }
   | { allowed: false; code: "QUERY_RATE" | "ROW_BUDGET"; queriesUsed: number; rowsUsed: number };
 
+export interface RowCharge {
+  id: string;
+  rows: number;
+  budgets: { key: string; limit: number }[];
+}
+
 export interface RateLimitStore {
+  /** All budgets change together. A cancellation also fences late arrivals. */
+  chargeIfFits?(charge: RowCharge, cancel?: boolean): Promise<boolean>;
   readonly kind: "memory" | "redis";
   /**
    * Atomically checks the query window and row budget for `key` and, when both
@@ -71,7 +79,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
   }
 
   private evict(now: number): void {
-    if (this.states.size <= this.maxTrackedKeys) return;
+    if (this.states.size < this.maxTrackedKeys) return;
     const cutoff = now - this.queryWindowMs;
     for (const [key, st] of this.states) {
       const idle =
@@ -79,12 +87,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
         st.queryTimestamps[st.queryTimestamps.length - 1] <= cutoff;
       if (idle && now - st.windowStart > this.rowWindowMs) this.states.delete(key);
     }
-    if (this.states.size > this.maxTrackedKeys) {
-      const oldest = [...this.states.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen);
-      for (let i = 0; i < this.states.size - this.maxTrackedKeys; i++) {
-        this.states.delete(oldest[i][0]);
-      }
-    }
+    if (this.states.size >= this.maxTrackedKeys) throw new Error("Active rate-limit capacity reached.");
   }
 
   private state(key: string, now: number): PrincipalState {
@@ -121,16 +124,49 @@ export class MemoryRateLimitStore implements RateLimitStore {
     this.state(key, this.now()).rowsConsumed += Math.max(0, Math.trunc(rows));
   }
 
+  private receipts = new Map<string, {
+    signature: string; allowed: boolean; starts: number[]; expires: number;
+  }>();
+
+  async chargeIfFits(charge: RowCharge, cancel = false): Promise<boolean> {
+    const { id, rows, budgets } = charge;
+    const signature = JSON.stringify([rows, budgets]);
+    const now = this.now();
+    for (const [key, item] of this.receipts) {
+      if (item.expires > now) break;
+      this.receipts.delete(key);
+    }
+    const prior = this.receipts.get(id);
+    if (prior) {
+      if (prior.signature !== signature) throw new Error("Delivery ID conflict");
+      if (cancel && prior.allowed) {
+        budgets.forEach(({ key }, i) => {
+          const state = this.states.get(key);
+          if (state && state.windowStart === prior.starts[i]) state.rowsConsumed -= rows;
+        });
+        prior.allowed = false;
+      }
+      return prior.allowed;
+    }
+    const states = budgets.map(b => this.state(b.key, now));
+    const allowed = !cancel && states.every((s, i) => s.rowsConsumed + rows <= budgets[i].limit);
+    if (allowed) for (const s of states) s.rowsConsumed += rows;
+    this.receipts.set(id, { signature, allowed, starts: states.map(s => s.windowStart),
+      expires: now + this.rowWindowMs + 60_000 });
+    return allowed;
+  }
+
   async ping(): Promise<boolean> {
     return true;
   }
 
   async reset(key?: string): Promise<void> {
     if (key) this.states.delete(key);
-    else this.states.clear();
+    else { this.states.clear(); this.receipts.clear(); }
   }
 
   async close(): Promise<void> {
+    this.receipts.clear();
     this.states.clear();
   }
 

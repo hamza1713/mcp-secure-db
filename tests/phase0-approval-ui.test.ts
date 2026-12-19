@@ -62,7 +62,7 @@ describe("Phase 0 P0-2: approval notifications & web console", () => {
     );
   });
 
-  it("emits signed PENDING_APPROVAL webhook and approves via /api/approvals and /approvals", async () => {
+  it("emits signed PENDING_APPROVAL webhook and refuses API keys and links as approval credentials", async () => {
     const alerts: Array<{ sig: string; body: any; raw: string }> = [];
     webhookSrv = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -92,7 +92,6 @@ describe("Phase 0 P0-2: approval notifications & web console", () => {
       approvals: {
         rules: [{ name: "usage_second_person", level: "second_person", when: { tables: ["api_usage"] } }],
         ttl_seconds: 300,
-        allow_non_oauth_approvers: true,
         public_base_url: "https://gateway.example.test",
       },
     });
@@ -136,64 +135,24 @@ describe("Phase 0 P0-2: approval notifications & web console", () => {
 
     const link = new URL(alerts[0].body.approval_url);
     const reviewToken = link.searchParams.get("token");
-    expect(reviewToken).toBeTruthy();
+    expect(reviewToken).toBeNull();
     const linkOnly = await instance.server.fetch(
       new Request(`http://localhost/api/approvals/${approvalId}/decision`, {
         method: "POST",
-        headers: { "x-approval-token": reviewToken!, "content-type": "application/json" },
+        headers: { "x-approval-token": "navigation-only", "content-type": "application/json" },
         body: JSON.stringify({ decision: "approved" }),
       })
     );
     expect(linkOnly.status).toBe(401);
 
-    // Approver fetches /approvals HTML console and /api/approvals
-    const htmlRes = await instance.server.fetch(
-      new Request("http://localhost/approvals", {
-        headers: { authorization: "Bearer key-approver" },
-      })
-    );
-    expect(htmlRes.status).toBe(200);
-    expect(htmlRes.headers.get("content-security-policy")).toContain("default-src 'none'");
-    const html = await htmlRes.text();
-    expect(html).toContain(approvalId);
-    expect(html).toContain("alice@corp.test");
-
-    // Self-approval by requester via HTTP API fails closed
-    const selfDecision = await instance.server.fetch(
-      new Request(`http://localhost/api/approvals/${approvalId}/decision`, {
-        method: "POST",
-        headers: {
-          authorization: "Bearer key-analyst",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ decision: "approved" }),
-      })
-    );
-    expect(selfDecision.status).toBe(403);
-
-    // Approver approves via HTTP API
-    const approveRes = await instance.server.fetch(
-      new Request(`http://localhost/api/approvals/${approvalId}/decision`, {
-        method: "POST",
-        headers: {
-          authorization: "Bearer key-approver",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ decision: "approved", reason: "Reviewed in web console" }),
-      })
-    );
-    expect(approveRes.status).toBe(200);
-    const decided = await approveRes.json();
-    expect(decided.decided.status).toBe("approved");
-
-    // Requester retries the MCP query with approval_id and succeeds
-    const rerun = await callTool(
-      instance,
-      "execute_analytical_sql",
-      { query: "SELECT endpoint, request_count FROM api_usage LIMIT 5", approval_id: approvalId },
-      "key-analyst"
-    );
-    expect(rerun.isError).toBeUndefined();
-    expect(JSON.parse(rerun.content[0].text).rowCount).toBeGreaterThan(0);
+    for (const key of ["key-analyst", "key-approver"]) {
+      const response = await instance.server.fetch(
+        new Request(`http://localhost/api/approvals/${approvalId}/decision`, {
+          method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+          body: JSON.stringify({ decision: "approved" }),
+        })
+      );
+      expect(response.status).toBe(401);
+    }
   });
 });

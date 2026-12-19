@@ -174,7 +174,7 @@ describe("approval page end to end", () => {
       return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
     }
     codes.delete(body.get("code")!);
-    return Response.json({ access_token: oauth.sign({ azp: PAGE_CLIENT, auth_time: nowS(), ...entry.claims }) });
+    return Response.json({ access_token: oauth.sign({ tenant_id: "acme", azp: PAGE_CLIENT, auth_time: nowS(), ...entry.claims }) });
   };
 
   beforeAll(async () => {
@@ -230,7 +230,7 @@ describe("approval page end to end", () => {
     });
 
   const alice = (claims: Record<string, unknown> = {}) =>
-    oauth.sign({ sub: "alice", email: "alice@example.com", groups: ["db-analysts"], azp: "console", ...claims });
+    oauth.sign({ tenant_id: "acme", sub: "alice", email: "alice@example.com", groups: ["db-analysts"], azp: "console", ...claims });
   const bobClaims = { sub: "bob", email: "bob@example.com", groups: ["db-admins"] };
 
   async function holdQuery(query: string) {

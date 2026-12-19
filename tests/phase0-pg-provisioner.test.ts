@@ -4,11 +4,11 @@
 import { describe, it, expect } from "vitest";
 import { resolvePolicyObject } from "../src/policy/loader.js";
 import {
-  generatePostgresRoleProvisioningSql,
   maskedSchemaForPgRole,
 } from "../src/database/pg-role-provisioner.js";
 import { PostgresQueryEngine } from "../src/database/postgres-adapter.js";
-import { DEFAULT_TABLE_METADATA } from "../src/database/seed.js";
+import { compareAccess } from "../src/database/pg-access-diff.js";
+import type { Catalog } from "../src/database/pg-access-catalog.js";
 
 describe("Phase 0 P0-3: PostgreSQL role provisioner & masked search_path", () => {
   const policy = resolvePolicyObject(
@@ -35,24 +35,34 @@ describe("Phase 0 P0-3: PostgreSQL role provisioner & masked search_path", () =>
     process.cwd()
   );
 
-  it("generates column-restricted grants for block roles and masked views for transform roles", () => {
-    const ddl = generatePostgresRoleProvisioningSql(policy, {
-      tableMetadata: DEFAULT_TABLE_METADATA,
-    });
+  const catalog: Catalog = {
+    database: "example", login: "gateway", fingerprint: "a".repeat(32), roles: [],
+    relations: [{ schema: "public", name: "orders", oid: 123, kind: "r", owner: "dba",
+      rls: false, policies: "", definition: null, columns: [
+        { name: "id", type: "integer" }, { name: "secret", type: "text" },
+      ] }],
+  };
+  const restricted = resolvePolicyObject({
+    version: 1, engine: { type: "postgres" },
+    roles: { analyst: { tables: ["orders"], pg_role: "reader" }, public_viewer: { tables: [] }, admin: { tables: [] } },
+    pii: { columns: { orders: ["secret"] } },
+  }, process.cwd());
 
-    // Block role gets non-PII columns only
-    expect(ddl).toContain('GRANT SELECT ("id", "name", "plan", "created_at") ON "public"."customers" TO "mcp_viewer";');
+  it("limits unfamiliar tables to classified columns and never edits PUBLIC", () => {
+    const { sql } = compareAccess(restricted, catalog);
+    expect(sql).toContain('GRANT SELECT ("id") ON "public"."orders" TO "reader"');
+    expect(sql).not.toContain("FROM PUBLIC");
+    expect(() => compareAccess(restricted, { ...catalog, relations: [] })).toThrow(/Missing/);
+  });
 
-    // Transform role gets masked view schema, REVOKE on raw table, and masked SELECT on view
-    expect(ddl).toContain('CREATE SCHEMA IF NOT EXISTS "mcp_masked_mcp_analyst_masked";');
-    expect(ddl).toContain('CREATE OR REPLACE VIEW "mcp_masked_mcp_analyst_masked"."customers" AS');
-    expect(ddl).toContain("regexp_replace(\"billing_email\"::text");
-    expect(ddl).toContain("'***' || right(\"stripe_customer_id\"::text, 4)");
-    expect(ddl).toContain('REVOKE ALL ON "public"."customers" FROM "mcp_analyst_masked";');
-    expect(ddl).toContain('GRANT SELECT ON "mcp_masked_mcp_analyst_masked"."customers" TO "mcp_analyst_masked";');
-
-    // Admin gets full table SELECT
-    expect(ddl).toContain('GRANT SELECT ON "public"."customers" TO "mcp_admin";');
+  it("refuses shared roles and reconciles a dedicated role after policy tightening", () => {
+    const role = { name: "reader", managed: false, member: true, unsafe: false,
+      writes: false, schemas: ["public"], reads: { "123": ["id", "secret"] } };
+    expect(compareAccess(restricted, { ...catalog, roles: [role] }).conflicts).toHaveLength(1);
+    role.managed = true;
+    expect(compareAccess(restricted, { ...catalog, roles: [role] }).sql).toContain("REVOKE SELECT");
+    role.reads["123"] = ["id"];
+    expect(compareAccess(restricted, { ...catalog, roles: [role] }).changed.size).toBe(0);
   });
 
   it("prepends masked schema ahead of allowedSchemas in PostgreSQL buildSessionInitSql for transform grants", () => {

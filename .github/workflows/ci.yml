@@ -122,10 +122,11 @@ jobs:
 
       - name: Run live integration test suite (PostgreSQL, Redis, Keycloak)
         env:
+          PG_DBA_TEST_URL: postgres://postgres:postgres_test_pw@localhost:5432/mcp_analytics
           PG_TEST_URL: postgres://mcp_gateway:mcp_gateway_test_pw@localhost:5432/mcp_analytics
           REDIS_TEST_URL: redis://localhost:6379
           KEYCLOAK_URL: http://localhost:8080
-        run: pnpm run test:integration
+        run: pnpm run test:integration --maxWorkers=1
 
   chart:
     runs-on: ubuntu-latest

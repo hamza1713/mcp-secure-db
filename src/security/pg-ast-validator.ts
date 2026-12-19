@@ -791,6 +791,7 @@ export class PostgresAstValidator {
       columnsAccessed: [...state.columnsAccessed],
       functionsUsed: [...state.functionsUsed],
       limitInjected: limitApplied,
+      defaultLimitApplied: !selectStmt.limitCount,
       ...(state.transformed.length > 0
         ? {
             transformedOutputs: state.transformed.map(({ position: _p, ...o }) => o),
@@ -840,6 +841,9 @@ export class PostgresAstValidator {
       }
     }
 
+    if (selectStmt.limitOption === "LIMIT_OPTION_WITH_TIES") {
+      throw new Error("FETCH WITH TIES is not bounded.");
+    }
     if (selectStmt.limitCount) {
       const parsedLimit = this.extractNonNegativeIntConst(
         selectStmt.limitCount,
@@ -851,23 +855,19 @@ export class PostgresAstValidator {
           limitApplied: parsedLimit,
         };
       }
-      // Clamp explicit LIMIT / FETCH FIRST exceeding maxRows cleanly via planner-pushed wrapper
-      return {
-        sanitizedQuery: `SELECT * FROM (${noTrailingSemi}) AS _mcp_bounded LIMIT ${this.maxRows}`,
-        limitApplied: this.maxRows,
-      };
+      throw new Error(`LIMIT exceeds maximum allowed limit of ${this.maxRows}.`);
     }
 
     // No explicit LIMIT supplied: append directly on simple SELECT or wrap compound query
     if (!isCompound && !selectStmt.limitOffset) {
       return {
-        sanitizedQuery: `${noTrailingSemi} LIMIT ${this.defaultLimit}`,
+        sanitizedQuery: `${noTrailingSemi}\nLIMIT ${this.defaultLimit}`,
         limitApplied: this.defaultLimit,
       };
     }
 
     return {
-      sanitizedQuery: `SELECT * FROM (${noTrailingSemi}) AS _mcp_bounded LIMIT ${this.defaultLimit}`,
+      sanitizedQuery: `SELECT * FROM (${noTrailingSemi}\n) AS _mcp_bounded LIMIT ${this.defaultLimit}`,
       limitApplied: this.defaultLimit,
     };
   }

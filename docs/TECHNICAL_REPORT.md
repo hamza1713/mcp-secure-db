@@ -73,7 +73,7 @@ Built with `node-sql-parser` (`5.4.0` [E:CLAIM-002]), the validator parses SQL i
 - **Function Allowlist**: Rejects unknown functions by default [E:CLAIM-018]. Permitted functions: `LOWER`, `UPPER`, `TRIM`, `SUBSTR`, `LENGTH`, `ROUND`, `ABS`, `MIN`, `MAX`, `COUNT`, `SUM`, `AVG`, `COALESCE`, `IFNULL`, `NULLIF`, `STRFTIME`, `DATE`, `TIME`, `DATETIME`, `CAST`, `TYPEOF` [E:CLAIM-018]. Multi-argument requirements for `COALESCE` are verified.
 - **Join Constraints**: Rejects explicit `CROSS JOIN`, `NATURAL JOIN`, comma-separated Cartesian joins, and tautological `ON` conditions (e.g. `ON 1=1`, `ON c.id = c.id`, `ON c.id = u.id OR 1=1`) [E:CLAIM-019].
 - **Compound Query Bound**: Caps compound SELECT branches (`UNION`, `UNION ALL`) to 5 [E:CLAIM-021].
-- **Automatic Limit Clamping**: Injects `LIMIT 100` when omitted and clamps requests above 1000 down to 1000 [E:CLAIM-007].
+- **Row limits.** Applies `LIMIT 100` when omitted and rejects requests above 1000 [E:CLAIM-007].
 
 ### 3.3 Multi-Layer Fail-Closed PII Protection (P0-5)
 Sensitive columns (`billing_email`, `stripe_customer_id`, `webhook_secret`, `client_ip`, `hashed_secret`) are protected by three coordinated layers [E:CLAIM-020]:

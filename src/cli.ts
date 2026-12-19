@@ -4,12 +4,12 @@ dotenv.config({ quiet: true });
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { Delivery, delivery, observeHttpDelivery } from "./security/delivery.js";
 import { parseArgs } from "node:util";
 import { AuthenticatedRole, validateTenantId } from "./security/rbac.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
 import { verifyAuditLogChain, verifyAuditLogFile } from "./database/audit.js";
-import { generatePostgresRoleProvisioningSql } from "./database/pg-role-provisioner.js";
-import { DEFAULT_TABLE_METADATA } from "./database/seed.js";
+import { reviewPostgresAccess } from "./database/pg-role-provisioner.js";
 import { createSecureMcpServer } from "./server.js";
 import { VERSION } from "./version.js";
 import { claimProcessShutdown, installGracefulShutdown } from "./lifecycle/shutdown.js";
@@ -36,7 +36,8 @@ Options:
   --stdio-tenant <id>        Optional local tenantId paired with --stdio-role in stdio mode
   --validate-policy          Validate policy file, live schema introspection, and all templates, then exit
   --offline                  With --validate-policy, validate policy schema and templates without connecting to PostgreSQL
-  --provision-pg-roles       Draft PostgreSQL role grants from policy and demo metadata for review
+  --provision-pg-roles       Preview a live PostgreSQL permission migration for DBA review
+  --verify-pg-roles          Check effective PostgreSQL access without changing grants
   --out <path>               Write --provision-pg-roles DDL to a file instead of stdout
   --verify-audit [path]      Cryptographically verify SHA-256 / HMAC-SHA256 hash chain of an audit JSONL file, then exit
   --audit-path <path>        Explicit audit JSONL path for --verify-audit (defaults to $MCP_SECURE_DB_AUDIT_PATH or ./data/audit.jsonl)
@@ -71,6 +72,7 @@ async function main(): Promise<void> {
       "stdio-role": { type: "string" },
       "stdio-tenant": { type: "string" },
       "validate-policy": { type: "boolean", default: false },
+      "verify-pg-roles": { type: "boolean", default: false },
       "provision-pg-roles": { type: "boolean", default: false },
       out: { type: "string" },
       "verify-audit": { type: "boolean", default: false },
@@ -164,19 +166,14 @@ async function main(): Promise<void> {
 
   const policy = configPath ? loadPolicyFromFile(configPath) : undefined;
 
-  if (values["provision-pg-roles"]) {
-    if (!policy) {
-      process.stderr.write(
-        "[mcp-secure-db] --provision-pg-roles requires --config <path> or MCP_SECURE_DB_POLICY_PATH.\n"
-      );
-      process.exit(1);
+  if (values["provision-pg-roles"] || values["verify-pg-roles"]) {
+    if (!policy || values.offline || (values["verify-pg-roles"] && (values["provision-pg-roles"] || values.out))) {
+      throw new Error("Choose one live PostgreSQL command with --config. Only preview supports --out.");
     }
-    const ddl = generatePostgresRoleProvisioningSql(policy, {
-      tableMetadata: DEFAULT_TABLE_METADATA,
-    });
+    const ddl = await reviewPostgresAccess(policy, values["verify-pg-roles"]);
     if (values.out) {
       const outPath = path.resolve(values.out);
-      fs.writeFileSync(outPath, ddl + "\n", "utf8");
+      fs.writeFileSync(outPath, ddl + "\n", { flag: "wx", mode: 0o600 });
       process.stderr.write(`[mcp-secure-db] Wrote PostgreSQL provisioning DDL to '${outPath}'.\n`);
     } else {
       process.stdout.write(ddl + "\n");
@@ -429,13 +426,14 @@ async function main(): Promise<void> {
           : `Bearer ${envToken}`;
       }
 
+      const scope = new Delivery();
       try {
         const req = new Request("http://localhost/mcp", {
           method: "POST",
           headers,
           body: line,
         });
-        const res = await instance.server.fetch(req);
+        const res = await delivery.run(scope, () => instance.server.fetch(req));
         const bodyText = await res.text();
 
         // MCP notifications (no `id`) do not expect a JSON-RPC response frame
@@ -448,8 +446,9 @@ async function main(): Promise<void> {
         }
 
         const payload = extractJsonRpcPayload(bodyText);
-        if (payload) {
+        if (payload && process.stdout.writable && !process.stdout.destroyed) {
           rawStdoutWrite(payload + "\n");
+          scope.write();
         }
       } catch (err: any) {
         if (parsedMsg && Object.hasOwn(parsedMsg, "id")) {
@@ -464,6 +463,8 @@ async function main(): Promise<void> {
             }) + "\n"
           );
         }
+      } finally {
+        await scope.close();
       }
     }
 
@@ -487,6 +488,7 @@ async function main(): Promise<void> {
   process.stderr.write(
     `[mcp-secure-db] starting HTTP server on http://${host}:${port}/mcp (engine=${instance.policy.engine.type}, policy=${instance.policy.mode}, templates=${instance.policy.templates.length}, auth=${oauthEnvSet ? "oauth-jwt" : "api-keys"})\n`
   );
+  observeHttpDelivery();
   await instance.server.listen(port, { host });
 }
 

@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import type {
   RateLimitStore,
+  RowCharge,
   RateLimitTier,
   StoreConsumeResult,
   WindowSettings,
@@ -56,6 +57,43 @@ function loadRedisModule(): Promise<typeof import("@redis/client")> {
 }
 
 const sha1 = (s: string) => crypto.createHash("sha1").update(s, "utf8").digest("hex");
+// KEYS are one user's counters, optional agent counter and a delivery receipt.
+// Match each counter's original absolute expiration before compensating it.
+const CHARGE_SCRIPT = `
+local receipt = KEYS[#KEYS]
+local prior = redis.call('GET', receipt)
+local cancel = ARGV[1] == 'cancel'
+local ttl = tonumber(ARGV[2])
+local rows = tonumber(ARGV[3])
+local signature = ARGV[4]
+local totals = {}
+local ends = {}
+local allowed = 1
+for i=1,#KEYS-1 do
+  totals[i] = tonumber(redis.call('GET', KEYS[i]) or '0')
+  ends[i] = redis.call('PEXPIRETIME', KEYS[i])
+  if totals[i] + rows > tonumber(ARGV[4+i]) then allowed = 0 end
+end
+if prior then
+  local value = cjson.decode(prior)
+  if value.signature ~= signature then return redis.error_reply('Delivery ID conflict') end
+  if not cancel or value.allowed == 0 then return value.allowed end
+  for i=1,#KEYS-1 do
+    if ends[i] == value.ends[i] and totals[i] >= rows then redis.call('DECRBY', KEYS[i], rows) end
+  end
+end
+if cancel then allowed = 0 end
+if allowed == 1 then
+  for i=1,#KEYS-1 do
+    redis.call('INCRBY', KEYS[i], rows)
+    if ends[i] < 0 then redis.call('PEXPIRE', KEYS[i], ttl) end
+    ends[i] = redis.call('PEXPIRETIME', KEYS[i])
+  end
+end
+redis.call('SET', receipt, cjson.encode({signature=signature,allowed=allowed,ends=ends}), 'PX', ttl+60000)
+return allowed
+`;
+const CHARGE_SHA = sha1(CHARGE_SCRIPT);
 const CONSUME_SHA = sha1(CONSUME_SCRIPT);
 const ADD_ROWS_SHA = sha1(ADD_ROWS_SCRIPT);
 
@@ -152,7 +190,8 @@ export class RedisRateLimitStore implements RateLimitStore {
 
   private keys(key: string) {
     // Hash tag keeps one principal's keys on a single cluster slot.
-    const base = `${this.prefix}{${key}}`;
+    const [user, agent] = key.split("/");
+    const base = `${this.prefix}{${user}}${agent ? ":" + agent : ""}`;
     return { queries: `${base}:q`, rows: `${base}:r`, seq: `${base}:s` };
   }
 
@@ -195,6 +234,39 @@ export class RedisRateLimitStore implements RateLimitStore {
     const n = Math.max(0, Math.trunc(rows));
     if (n === 0) return;
     await this.evalScript(ADD_ROWS_SHA, ADD_ROWS_SCRIPT, [this.keys(key).rows], [n, this.rowWindowMs]);
+  }
+
+  // A single server clock decides which intents a recovery worker may
+  // claim. A claimed intent cannot subsequently authorize a release.
+  async intent(action: "prepare" | "release" | "claim" | "remove", charge?: RowCharge) {
+    const script = `
+      local t = redis.call('TIME')
+      local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
+      if ARGV[1] == 'prepare' then
+        return redis.call('ZADD', KEYS[1], 'NX', now + 5000, ARGV[2])
+      elseif ARGV[1] == 'claim' then
+        local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 32)
+        for _,item in ipairs(items) do redis.call('ZADD', KEYS[1], 0, item) end
+        return items
+      elseif ARGV[1] == 'release' then
+        local deadline = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[2]) or '0')
+        if deadline <= now then return 0 end
+      end
+      return redis.call('ZREM', KEYS[1], ARGV[2])
+    `;
+    return this.evalScript<number | string[]>(sha1(script), script, [this.prefix + "delivery:intents"],
+      [action, charge ? JSON.stringify(charge) : ""]);
+  }
+
+  async chargeIfFits(charge: RowCharge, cancel = false): Promise<boolean> {
+    const { budgets, id, rows } = charge;
+    const counters = budgets.map(b => this.keys(b.key).rows);
+    const result = await this.evalScript<number>(CHARGE_SHA, CHARGE_SCRIPT,
+      [...counters, counters[0] + ":receipt:" + id],
+      [cancel ? "cancel" : "charge", this.rowWindowMs, rows,
+        sha1(JSON.stringify([rows, budgets])), ...budgets.map(b => b.limit)]);
+    if (result !== 0 && result !== 1) throw new Error("Invalid accounting reply");
+    return result === 1;
   }
 
   async ping(): Promise<boolean> {

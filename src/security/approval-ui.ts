@@ -246,8 +246,7 @@ export function registerApprovalHttpRoutes(deps: ApprovalUiDependencies): void {
         return null;
       }
     } else {
-      if (!policy.approvals.allowNonOauthApprovers) return null;
-      ctx = { request: c.req };
+      return null;
     }
     const identity = resolveCredentials(undefined, ctx);
     return identity.authenticated && identity.role !== "unauthenticated" ? { ctx, identity } : null;

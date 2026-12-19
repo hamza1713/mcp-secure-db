@@ -184,13 +184,20 @@ describe("Company Database and Real-World LLM Testing Suite", () => {
         WITH RECURSIVE spin(n) AS (
           SELECT 1
           UNION ALL
-          SELECT n + 1 FROM spin WHERE n < 500000000
+          SELECT n + 1 FROM spin WHERE n < 3000000
         )
         SELECT SUM(n) AS total FROM spin;
       `;
-      await expect(
-        engine.executeQuery(runawaySql, "analyst", "adversary-1")
-      ).rejects.toThrow(QueryTimeoutError);
+      const timed = new SecureDatabaseEngine({ sqliteDbPath: testCompanyDbPath, timeoutMs: 50 });
+      try {
+        await timed.init();
+        await expect(
+          timed.executeQuery(runawaySql, "analyst", "adversary-1")
+        ).rejects.toThrow(QueryTimeoutError);
+        expect(timed.getWorkerTerminationCount()).toBe(1);
+      } finally {
+        await timed.close();
+      }
     });
   });
 });

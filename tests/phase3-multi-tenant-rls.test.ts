@@ -312,6 +312,10 @@ describe("Phase 3: Multi-Tenant Isolation (RBAC, :ctx.* Templates & PostgreSQL R
     // The catalog comes from seedTableMetadata above, so skip live introspection
     // and record only the query transaction.
     (pgEngine as any).catalogLoaded = true;
+    // Only the transaction is mocked here. Live catalog verification has its
+    // own two-monitor integration test in postgres-permission-drift.test.ts.
+    const verified: string[] = [];
+    pgEngine.verifyAccess = async role => { verified.push(role); };
     (pgEngine as any).pool = {
       connect: async () => ({
         query: async (q: any, vals?: unknown[]) => {
@@ -341,6 +345,8 @@ describe("Phase 3: Multi-Tenant Isolation (RBAC, :ctx.* Templates & PostgreSQL R
       );
       expect(res.rowCount).toBe(1);
       expect(released).toBe(true);
+      expect(verified).toEqual(["analyst"]);
+      expect(recordedCalls.some(call => call.sql.startsWith("FETCH FORWARD"))).toBe(true);
 
       // Verify exact transaction sequence: BEGIN READ ONLY -> parameterized set_config -> SET LOCAL ROLE -> SELECT -> ROLLBACK
       expect(recordedCalls[0].sql).toContain("BEGIN READ ONLY");

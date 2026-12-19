@@ -83,6 +83,7 @@ export class SecureDatabaseEngine {
   }> = [];
   private requestSeq = 0;
   private workerTerminationCount = 0;
+  private readonly retiringWorkers = new Set<Promise<number>>();
 
   private readonly timeoutMs: number;
   private readonly maxPageCount: number;
@@ -447,13 +448,22 @@ export class SecureDatabaseEngine {
     return this.workerTerminationCount;
   }
 
+  private retireWorker(worker: Worker): void {
+    // Native SQLite can still hold a file after the caller's deadline.
+    // Keep the deadline immediate, but let close() wait for actual exit.
+    const exit = worker.terminate();
+    this.retiringWorkers.add(exit);
+    const forget = () => this.retiringWorkers.delete(exit);
+    void exit.then(forget, forget);
+  }
+
   public async close(): Promise<void> {
     while (this.waitQueue.length > 0) {
       const waiter = this.waitQueue.shift();
       waiter?.reject(new Error("SQLite worker pool closed."));
     }
 
-    const terminations: Promise<number>[] = [];
+    const terminations = [...this.retiringWorkers];
     for (const slot of this.slots) {
       if (slot.worker) {
         const w = slot.worker;
@@ -505,7 +515,7 @@ export class SecureDatabaseEngine {
           slot.readyPromise = null;
         }
         cleanup();
-        void worker.terminate();
+        this.retireWorker(worker);
         reject(
           new QueryTimeoutError(
             `Query exceeded hard deadline of ${deadlineMs}ms; SQLite worker #${slot.id} was terminated.`
@@ -528,7 +538,7 @@ export class SecureDatabaseEngine {
           slot.readyPromise = null;
         }
         cleanup();
-        void worker.terminate();
+        this.retireWorker(worker);
         reject(err);
       };
 
@@ -609,6 +619,7 @@ export class SecureDatabaseEngine {
       const startTime = performance.now();
 
       try {
+        await execCtx?.beforeDispatch?.();
         const workerRes = await this.sendSlotRequest(
           slot,
           {
@@ -705,7 +716,6 @@ export class SecureDatabaseEngine {
           executionTimeMs,
           rowCount: rows.length,
         });
-        this.metrics.addRowsReturned(role, toolName, rows.length);
 
         return {
           query: sqlToExecute,

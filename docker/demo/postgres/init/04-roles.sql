@@ -35,3 +35,36 @@ GRANT mcp_viewer, mcp_analyst, mcp_admin TO mcp_gateway;
 ALTER ROLE mcp_gateway SET default_transaction_read_only = on;
 ALTER ROLE mcp_gateway SET statement_timeout = '5000ms';
 ALTER ROLE mcp_gateway SET idle_in_transaction_session_timeout = '10000ms';
+CREATE ROLE mcp_view_owner NOLOGIN;
+CREATE SCHEMA mcp_masked_mcp_analyst;
+GRANT USAGE ON SCHEMA public TO mcp_view_owner;
+GRANT SELECT ON customers TO mcp_view_owner;
+GRANT USAGE ON SCHEMA mcp_masked_mcp_analyst TO mcp_analyst;
+REVOKE SELECT ON customers FROM mcp_analyst;
+DO $views$
+DECLARE projection text;
+BEGIN
+  SELECT string_agg(CASE attname
+    WHEN 'contact_name' THEN '''[REDACTED]''::text AS contact_name'
+    WHEN 'contact_email' THEN 'regexp_replace(contact_email, ''^(.).*(@.*$)'', ''\1***\2'') AS contact_email'
+    WHEN 'contact_phone' THEN '''***'' || right(contact_phone,4) AS contact_phone'
+    ELSE quote_ident(attname) END, ', ' ORDER BY attnum) INTO projection
+    FROM pg_attribute WHERE attrelid='public.customers'::regclass AND attnum>0 AND NOT attisdropped;
+  EXECUTE 'CREATE VIEW mcp_masked_mcp_analyst.customers AS SELECT '||projection||' FROM public.customers';
+END $views$;
+ALTER VIEW mcp_masked_mcp_analyst.customers OWNER TO mcp_view_owner;
+GRANT SELECT ON mcp_masked_mcp_analyst.customers TO mcp_analyst;
+DO $registration$
+DECLARE r text;
+BEGIN
+  FOREACH r IN ARRAY ARRAY['mcp_viewer','mcp_analyst','mcp_admin','mcp_view_owner']
+  LOOP
+    EXECUTE format('COMMENT ON ROLE %I IS %L',r,'mcp-secure-db:'||current_database()||':mcp_gateway');
+  END LOOP;
+END $registration$;
+DO $seal$
+BEGIN
+  PERFORM set_config('search_path','pg_catalog',true);
+  EXECUTE format('COMMENT ON VIEW mcp_masked_mcp_analyst.customers IS %L',
+    'mcp-view:'||md5(pg_get_viewdef('mcp_masked_mcp_analyst.customers'::regclass)));
+END $seal$;

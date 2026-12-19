@@ -1,4 +1,5 @@
 import pg from "pg";
+import { PgAccessMonitor } from "./pg-access-monitor.js";
 const { Pool } = pg;
 import type { PgPoolStats } from "./query-engine.js";
 import {
@@ -143,6 +144,13 @@ export class PostgresQueryEngine implements QueryEngine {
   private ambiguousTables: Set<string> = new Set<string>();
   private validator: PostgresAstValidator;
   private pool: pg.Pool;
+  private monitor?: PgAccessMonitor;
+
+  accessState() { return this.monitor?.state ?? "verified"; }
+
+  async verifyAccess(role: UserRole) {
+    await this.monitor?.check(this.grantPolicies()[role]?.pgRole ?? "");
+  }
 
   constructor(options: PostgresSecureAdapterOptions = {}) {
     const allowedSchemas =
@@ -242,6 +250,14 @@ export class PostgresQueryEngine implements QueryEngine {
     poolConfig.application_name = "mcp-secure-db";
 
     this.pool = new Pool(poolConfig);
+    if (this.policy.mode === "file") {
+      this.monitor = new PgAccessMonitor(this.pool, this.policy, (state, count) => {
+        this.metrics.incCounter("mcp_secure_db_access_transitions_total", "PostgreSQL verification changes", { state });
+        this.audit.log({ principal: "gateway", role: "system", tool: "verify_pg_roles",
+          query: "", status: state === "verified" ? "SUCCESS" : "BLOCKED_AUTHORIZER",
+          reason: `Access ${state}, ${count} affected roles` });
+      });
+    }
     // Prevent idle backend disconnects from emitting an unhandled 'error' event that crashes Node
     this.pool.on("error", (err) => {
       this.audit.log({
@@ -384,6 +400,8 @@ export class PostgresQueryEngine implements QueryEngine {
     if (this.policy.mode === "file") {
       await this.verifyRoleMemberships();
       await this.introspectSchema();
+      await this.monitor?.check();
+      this.monitor?.start();
       this.catalogLoaded = true;
     }
   }
@@ -432,6 +450,7 @@ export class PostgresQueryEngine implements QueryEngine {
   }
 
   public async healthCheck(): Promise<boolean> {
+    if (this.monitor) return (await this.monitor.check()) !== "blocked";
     let client: pg.PoolClient | null = null;
     try {
       client = await this.pool.connect();
@@ -723,6 +742,27 @@ export class PostgresQueryEngine implements QueryEngine {
    * Also used by test suites (`executeRawForTest`) to test Postgres engine controls
    * when bypassing the AST validator.
    */
+  private async fetchBounded(client: pg.PoolClient, sql: string, params: unknown[], limit: number) {
+    // Test-only raw statements include non-SELECT commands. File policies always use the cursor.
+    if (this.policy.mode !== "file") return client.query({ text: sql, values: params, rowMode: "array" });
+    await client.query({ text: "DECLARE mcp_result NO SCROLL CURSOR FOR " + sql, values: params });
+    const rows: unknown[][] = [];
+    let size = 0;
+    const deadline = performance.now() + this.options.statementTimeoutMs;
+    for (;;) {
+      const batch = await client.query({ text: "FETCH FORWARD 32 FROM mcp_result", rowMode: "array" });
+      for (const row of batch.rows) {
+        size += Buffer.byteLength(JSON.stringify(row));
+        if (rows.length >= limit || size > Math.max(this.policy.maxResultBytes * 4, 1024 * 1024)) {
+          throw new Error("ResultTooLarge: database result exceeds the retrieval bound.");
+        }
+        rows.push(row);
+      }
+      if (performance.now() > deadline) throw new QueryTimeoutError("Result retrieval timed out.");
+      if (batch.rows.length < 32) return { rows, fields: batch.fields };
+    }
+  }
+
   public async executeValidatedSql(
     sqlToRun: string,
     role: Exclude<UserRole, "unauthenticated">,
@@ -732,6 +772,7 @@ export class PostgresQueryEngine implements QueryEngine {
     toolName = "execute_analytical_sql",
     execCtx?: ExecutionContextOptions
   ): Promise<QueryExecutionResult> {
+    await this.verifyAccess(role);
     const startTime = performance.now();
     let client: pg.PoolClient;
     try {
@@ -776,17 +817,15 @@ export class PostgresQueryEngine implements QueryEngine {
         await client.query(cmd);
       }
 
+      await execCtx?.beforeDispatch?.();
       const queryStart = performance.now();
-      const res = await client.query({
-        text: sqlToRun,
-        ...(params.length > 0 ? { values: params } : {}),
-        rowMode: "array",
-      });
+      const res = await this.fetchBounded(client, sqlToRun, params, limitApplied);
       const executionTimeMs =
         Math.round((performance.now() - queryStart) * 100) / 100;
       this.metrics.observeExecutionDurationMs(executionTimeMs);
 
       const columns = disambiguateColumnNames(res.fields.map((f) => f.name));
+      const disambiguated = [...columns];
       const rows = res.rows.map((rowArr) => {
         const obj: Record<string, unknown> = {};
         rowArr.forEach((val, idx) => {
@@ -810,6 +849,8 @@ export class PostgresQueryEngine implements QueryEngine {
         if (this.policy.aggregates.noiseMode !== "none") {
           applyAggregatePrivacyPostProcess(columns, rows, {
             noiseMode: this.policy.aggregates.noiseMode,
+            numericTextColumns: new Set(res.fields.flatMap((field, i) =>
+              [20, 1700].includes(field.dataTypeID) ? [disambiguated[i]] : [])),
             countRoundingStep: this.policy.aggregates.countRoundingStep,
             epsilon: this.policy.aggregates.epsilon,
             groupByColumns: new Set((execCtx.groupByColumns ?? []).map((c) => c.toLowerCase())),
@@ -849,7 +890,6 @@ export class PostgresQueryEngine implements QueryEngine {
         executionTimeMs,
         rowCount: rows.length,
       });
-      this.metrics.addRowsReturned(role, toolName, rows.length);
 
       return {
         query: sqlToRun,
@@ -1058,6 +1098,7 @@ export class PostgresQueryEngine implements QueryEngine {
   }
 
   public async close(): Promise<void> {
+    this.monitor?.stop();
     await this.pool.end();
   }
 

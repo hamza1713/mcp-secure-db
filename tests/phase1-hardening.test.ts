@@ -120,14 +120,13 @@ describe("Phase 1 Security Hardening & Silent Bug Regression Suite", () => {
   });
 
   describe("2. LIMIT offset,count & OFFSET Bounding + Worker rowCap(0)", () => {
-    it("clamps count in SQLite LIMIT offset, count syntax and reports real limitInjected", () => {
+    it("rejects excessive count in SQLite LIMIT offset, count syntax", () => {
       const res = sqliteVal.validate(
         "SELECT id, name FROM customers LIMIT 0, 9999999",
         "analyst"
       );
-      expect(res.valid).toBe(true);
-      expect(res.limitInjected).toBe(1000);
-      expect(res.sanitizedQuery).toContain("LIMIT 0, 1000");
+      expect(res.valid).toBe(false);
+      expect(res.violationReason).toMatch(/maximum/);
     });
 
     it("rejects excessive OFFSET in both LIMIT count OFFSET offset and LIMIT offset, count forms", () => {

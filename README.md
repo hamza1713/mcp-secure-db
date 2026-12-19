@@ -42,9 +42,10 @@ The OWASP MCP Top 10 lists command injection, prompt injection through contextua
 - **Execution deadlines.** SQLite terminates a worker on timeout. PostgreSQL limits statement execution. Queueing adds latency [E:CLAIM-025] [E:CLAIM-043].
 - **Local validation.** SQL policy checks do not call a language model [E:CLAIM-003].
 - **Verifiable audit trail.** Query and policy events can be logged to hash-chained JSONL with optional HMAC. Use the CLI to verify retained entries. Export is buffered and delivery can fail [E:CLAIM-060] [E:CLAIM-101].
+- **PostgreSQL deployment.** Follow the [DBA migration and recovery guide](docs/POSTGRES_OPERATIONS.md) before enabling data access [E:CLAIM-097].
 - **Works with your database.** SQLite out of the box, PostgreSQL with read-only transactions and least-privilege roles [E:CLAIM-043] [E:CLAIM-050].
 - **Agents are separate identities.** An AI agent acting for a person is identified from the verified token and gets only the overlap of that person's role and its own policy entry; undeclared agents are refused [E:CLAIM-081] [E:CLAIM-082].
-- **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, on a web approval page after signing in at your identity provider or with the `approve_query` tool, with a time-limited, audited break-glass for emergencies [E:CLAIM-086] [E:CLAIM-088] [E:CLAIM-096].
+- **People approve sensitive queries.** Policy rules can hold a query until the user or a second person approves it, on a web approval page after signing in at your identity provider or with the `approve_query` tool, with a separate confirmation rule for lower-risk requests [E:CLAIM-086] [E:CLAIM-088] [E:CLAIM-096].
 - **Mask instead of block.** Opt-in masking or tokenization of PII columns, and aggregate-only access that withholds groups below a minimum size [E:CLAIM-090] [E:CLAIM-091].
 - **Untrusted results.** An optional heuristic scanner flags suspected instructions. It has both misses and false positives [E:CLAIM-092] [E:CLAIM-093].
 - **Multiple replicas.** Redis can share rate counters and approvals. Row accounting happens after execution. Optional OpenTelemetry exports spans and audit logs [E:CLAIM-073] [E:CLAIM-074] [E:CLAIM-075].
@@ -145,7 +146,7 @@ Mapped against the official OWASP MCP Top 10 (2025, beta). The server **addresse
 
 - **It does not stop prompt injection itself.** It limits what an injected agent can *do*; it cannot stop an agent from reading data its role is allowed to read [E:CLAIM-046].
 - **Inference is still possible** across columns a role may legitimately query.
-- **Rate limits** default to process memory. Configure Redis in the policy for replicas. Concurrent queries can exceed a row budget [E:CLAIM-044] [E:CLAIM-073].
+- **Rate limits** default to process memory. Configure Redis in the policy for replicas. The gateway withholds a result that exceeds the remaining row allowance [E:CLAIM-044] [E:CLAIM-073].
 - **Reference implementation.** Use synthetic data for evaluation. Validate tenant isolation, template limits and audit delivery on your deployment and obtain an independent review before handling customer data.
 - **No compliance claim.** No claim of GDPR, HIPAA, SOC 2 or PCI compliance is made; that is out of scope.
 

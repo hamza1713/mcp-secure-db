@@ -29,6 +29,21 @@ describe.skipIf(!url)("Redis rate-limit store (live)", () => {
     await Promise.all(stores.map((s) => s.close()));
   });
 
+  it("permits only one four-row release with five remaining across replicas", async () => {
+    const keyPrefix = "mcpsdb:test:race:" + Date.now() + ":";
+    const limits = { ...TIERS, analyst: { maxRowsPerHour: 5, maxQueriesPerMinute: 10 } };
+    const replicas = [1, 2].map(() => {
+      const store = new RedisRateLimitStore({ url: url!, keyPrefix });
+      stores.push(store);
+      return new RateLimiter(limits, { store });
+    });
+    const outcomes = await Promise.allSettled(replicas.map(r => r.chargeReleasedRows("same", "analyst", 4)));
+    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1);
+    expect(await replicas[0].acquire("same", "analyst")).toMatchObject({ remainingRows: 1 });
+    await replicas[1].chargeReleasedRows("same", "analyst", 1);
+    expect(await replicas[0].acquire("same", "analyst")).toMatchObject({ allowed: false });
+  });
+
   it("enforces one shared limit across separate gateway replicas", async () => {
     // Two independent clients stand in for two replicas
     const prefix = `mcpsdb:test:replicas:${Date.now()}:`;
@@ -155,11 +170,13 @@ describe.skipIf(!url)("Gateway with the shared Redis store (live)", () => {
     });
     try {
       const outcomes: boolean[] = [];
+      const denials: string[] = [];
       for (let i = 0; i < 6; i++) {
         const r = await call(replicas[i % 2], "SELECT id FROM customers LIMIT 1");
+        if (r.isError) denials.push(r.content[0].text);
         outcomes.push(!r.isError);
       }
-      expect(outcomes).toEqual([true, true, true, true, false, false]);
+      expect(outcomes, JSON.stringify(denials)).toEqual([true, true, true, true, false, false]);
 
       const ready = await replicas[0].server.fetch(new Request("http://localhost/readyz"));
       expect(ready.status).toBe(200);

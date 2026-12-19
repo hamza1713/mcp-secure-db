@@ -38,6 +38,7 @@ export interface RequestIdentity {
 }
 
 export interface SecurityContext {
+  subject?: string;
   principal: string;
   role: UserRole;
   authenticated: boolean;
@@ -190,6 +191,7 @@ export interface ValidationResult {
   columnsAccessed: string[];
   functionsUsed?: string[];
   limitInjected?: number;
+  defaultLimitApplied?: boolean;
   violationReason?: string;
   /** PII columns selected for masking (pii_mode: transform). */
   transformedOutputs?: TransformedOutput[];

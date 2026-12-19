@@ -21,7 +21,7 @@ rate_limiting:
 
 roles:
   public_viewer:
-    tables: [customers, api_usage]
+    tables: []
   analyst:
     tables: [customers, api_usage]
     rate_limit:

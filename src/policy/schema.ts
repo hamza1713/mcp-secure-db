@@ -151,8 +151,8 @@ export const ApprovalsPolicySchema = z
     approver_clients: z.array(z.string().min(1).max(64)).max(32).default([]),
     /** An OAuth approver must have signed in within this many seconds (token auth_time). */
     max_auth_age_seconds: z.number().int().min(30).max(86400).default(600),
-    /** Let API-key and stdio callers approve (no fresh-login check is possible). Default false. */
-    allow_non_oauth_approvers: z.boolean().default(false),
+    /** Retained only for compatibility with explicit false. */
+    allow_non_oauth_approvers: z.literal(false).default(false),
     /** Emit PENDING_APPROVAL notifications to MCP_SECURE_DB_ALERT_WEBHOOK_URL. Default true. */
     notify_on_pending: z.boolean().default(true),
     /** External base URL used for signed approval links in notifications (e.g. https://gateway.example.com). */
@@ -530,6 +530,8 @@ export const PolicyFileSchema = z
       pg_tenant_setting: "app.tenant_id",
       pg_principal_setting: "app.principal",
     }),
+    results: z.object({ max_bytes: z.number().int().positive().max(64 * 1024 * 1024) })
+      .strict().default({ max_bytes: 1024 * 1024 }),
     adhoc_sql: AdhocSqlPolicySchema.default({
       enabled: true,
       allowed_roles: ["analyst", "admin"],

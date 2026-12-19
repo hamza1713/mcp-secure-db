@@ -30,7 +30,7 @@ function policyDoc(overrides: Record<string, unknown> = {}) {
         { name: "big_pulls_confirm", level: "confirm", when: { row_limit_above: 500 } },
       ],
       ttl_seconds: 300,
-      allow_non_oauth_approvers: true,
+      approver_clients: ["console"],
     },
     break_glass: { enabled: true, max_ttl_seconds: 600, min_reason_length: 15 },
     templates: [
@@ -164,33 +164,28 @@ describe("approval store", () => {
   });
 });
 
-describe("approvals end to end (API keys)", () => {
-  const KEYS = [
-    { token: "m2-analyst", role: "analyst", principal: "alice@example.com" },
-    { token: "m2-analyst-2", role: "analyst", principal: "carol@example.com" },
-    { token: "m2-admin", role: "admin", principal: "bob@example.com" },
-  ];
-  let savedKeys: string | undefined;
-  let clockMs = Date.parse("2026-12-01T10:00:00Z");
+describe("approvals end to end (OAuth)", () => {
+  let oauth: LocalOAuth;
+  let clockMs = Date.now();
+  const jwt = (key: string, tenant = "acme") => oauth.sign({
+    azp: "console", sub: key, email: key + "@example.com", tenant_id: tenant,
+    groups: [key === "m2-admin" ? "db-admins" : "db-analysts"], auth_time: Math.floor(clockMs / 1000),
+  });
   const instances: SecureMcpServerInstance[] = [];
 
   function gateway(doc = policyDoc()) {
     const audit = new AuditLogger({ enablePersistence: false });
-    const inst = createSecureMcpServer({ policy: resolve(doc), audit, oauth: null, now: () => clockMs });
+    const inst = createSecureMcpServer({ policy: resolve(doc), audit, oauth: oauth.provider(), now: () => clockMs });
     instances.push(inst);
     return { inst, audit };
   }
 
   const sql = (inst: SecureMcpServerInstance, query: string, key: string, approval_id?: string) =>
-    callTool(inst, "execute_analytical_sql", { query, ...(approval_id ? { approval_id } : {}) }, key);
+    callTool(inst, "execute_analytical_sql", { query, ...(approval_id ? { approval_id } : {}) }, jwt(key));
 
-  beforeAll(() => {
-    savedKeys = process.env.MCP_SECURE_DB_API_KEYS;
-    process.env.MCP_SECURE_DB_API_KEYS = JSON.stringify(KEYS);
-  });
+  beforeAll(async () => { oauth = await startLocalOAuth(); });
   afterAll(async () => {
-    if (savedKeys === undefined) delete process.env.MCP_SECURE_DB_API_KEYS;
-    else process.env.MCP_SECURE_DB_API_KEYS = savedKeys;
+    await oauth.close();
     for (const inst of instances) {
       await inst.closeResources();
       await inst.engine.close();
@@ -213,15 +208,19 @@ describe("approvals end to end (API keys)", () => {
     expect(approvalBody(await sql(inst, q, "m2-analyst", req.approval_id))).toMatchObject({ status: "pending" });
 
     // The requester cannot approve their own second_person request; another analyst has no rights.
-    const self = await callTool(inst, "approve_query", { approval_id: req.approval_id }, "m2-analyst");
+    const self = await callTool(inst, "approve_query", { approval_id: req.approval_id }, jwt("m2-analyst"));
     expect(self.content[0].text).toMatch(/Self-approval is not allowed/);
-    const peer = await callTool(inst, "approve_query", { approval_id: req.approval_id }, "m2-analyst-2");
+    const peer = await callTool(inst, "approve_query", { approval_id: req.approval_id }, jwt("m2-analyst-2"));
     expect(peer.content[0].text).toMatch(/can_approve/);
 
+    const outsider = jwt("m2-admin", "globex");
+    const otherList = await callTool(inst, "list_pending_approvals", {}, outsider);
+    expect(JSON.parse(otherList.content[0].text).pending).toEqual([]);
+    expect((await callTool(inst, "approve_query", { approval_id: req.approval_id }, outsider)).isError).toBe(true);
     // The admin sees and approves it.
-    const pending = JSON.parse((await callTool(inst, "list_pending_approvals", {}, "m2-admin")).content[0].text);
+    const pending = JSON.parse((await callTool(inst, "list_pending_approvals", {}, jwt("m2-admin"))).content[0].text);
     expect(pending.pending.map((r: any) => r.approval_id)).toContain(req.approval_id);
-    const ok = await callTool(inst, "approve_query", { approval_id: req.approval_id, reason: "ticket 7" }, "m2-admin");
+    const ok = await callTool(inst, "approve_query", { approval_id: req.approval_id, reason: "ticket 7" }, jwt("m2-admin"));
     expect(ok.isError).toBeUndefined();
 
     // A different query or caller cannot use the approval.
@@ -253,14 +252,14 @@ describe("approvals end to end (API keys)", () => {
     const { inst } = gateway();
     const q = "SELECT COUNT(*) AS n FROM api_usage";
     const a = approvalBody(await sql(inst, q, "m2-analyst"));
-    await callTool(inst, "deny_query", { approval_id: a.approval_id, reason: "not needed" }, "m2-admin");
+    await callTool(inst, "deny_query", { approval_id: a.approval_id, reason: "not needed" }, jwt("m2-admin"));
     expect(approvalBody(await sql(inst, q, "m2-analyst", a.approval_id)).reason).toMatch(/denied: not needed/);
 
     const b = approvalBody(await sql(inst, q, "m2-analyst"));
-    expect((await callTool(inst, "deny_query", { approval_id: b.approval_id }, "m2-analyst")).isError).toBeUndefined();
+    expect((await callTool(inst, "deny_query", { approval_id: b.approval_id }, jwt("m2-analyst"))).isError).toBeUndefined();
     // Another analyst cannot deny someone else's request.
     const c = approvalBody(await sql(inst, q, "m2-analyst"));
-    expect((await callTool(inst, "deny_query", { approval_id: c.approval_id }, "m2-analyst-2")).content[0].text).toMatch(
+    expect((await callTool(inst, "deny_query", { approval_id: c.approval_id }, jwt("m2-analyst-2"))).content[0].text).toMatch(
       /approval rights/
     );
   });
@@ -269,7 +268,7 @@ describe("approvals end to end (API keys)", () => {
     const { inst } = gateway();
     const q = "SELECT COUNT(*) AS n FROM api_usage";
     const a = approvalBody(await sql(inst, q, "m2-analyst"));
-    await callTool(inst, "approve_query", { approval_id: a.approval_id }, "m2-admin");
+    await callTool(inst, "approve_query", { approval_id: a.approval_id }, jwt("m2-admin"));
     clockMs += 301_000;
     expect(approvalBody(await sql(inst, q, "m2-analyst", a.approval_id)).reason).toMatch(/expired/);
   });
@@ -277,52 +276,42 @@ describe("approvals end to end (API keys)", () => {
   it("binds template approvals to the parameters", async () => {
     const { inst } = gateway();
     const call = (endpoint: string, approval_id?: string) =>
-      callTool(inst, "usage_by_endpoint", { endpoint, ...(approval_id ? { approval_id } : {}) }, "m2-analyst");
+      callTool(inst, "usage_by_endpoint", { endpoint, ...(approval_id ? { approval_id } : {}) }, jwt("m2-analyst"));
     const a = approvalBody(await call("/v1/query"));
     expect(a.level).toBe("second_person");
-    await callTool(inst, "approve_query", { approval_id: a.approval_id }, "m2-admin");
+    await callTool(inst, "approve_query", { approval_id: a.approval_id }, jwt("m2-admin"));
     expect(approvalBody(await call("/v1/other", a.approval_id)).reason).toMatch(/different request/);
     expect((await call("/v1/query", a.approval_id)).isError).toBeUndefined();
   });
 
-  it("break-glass skips approval for the person's own queries only, once at a time, with a reason", async () => {
+  it("break-glass never skips a second person", async () => {
     const { inst, audit } = gateway();
     const tools = async (key: string) =>
-      ((await (await import("./helpers/local-oauth.js")).rpc(inst, "tools/list", {}, key)).result.tools as any[]).map(
+      ((await (await import("./helpers/local-oauth.js")).rpc(inst, "tools/list", {}, jwt(key))).result.tools as any[]).map(
         (t) => t.name
       );
     expect(await tools("m2-analyst")).not.toContain("break_glass");
     expect(await tools("m2-admin")).toContain("break_glass");
 
-    expect((await callTool(inst, "break_glass", { reason: "short" }, "m2-admin")).content[0].text).toMatch(/at least 15/);
-    const on = await callTool(inst, "break_glass", { reason: "Incident 1234: billing outage", ttl_seconds: 120 }, "m2-admin");
+    expect((await callTool(inst, "break_glass", { reason: "short" }, jwt("m2-admin"))).content[0].text).toMatch(/at least 15/);
+    const on = await callTool(inst, "break_glass", { reason: "Incident 1234: billing outage", ttl_seconds: 120 }, jwt("m2-admin"));
     expect(on.isError).toBeUndefined();
-    expect((await callTool(inst, "break_glass", { reason: "Incident 1234: billing outage" }, "m2-admin")).content[0].text).toMatch(
+    expect((await callTool(inst, "break_glass", { reason: "Incident 1234: billing outage" }, jwt("m2-admin"))).content[0].text).toMatch(
       /already active/
     );
 
     const q = "SELECT COUNT(*) AS n FROM api_usage";
-    expect((await sql(inst, q, "m2-admin")).isError).toBeUndefined();
+    expect(approvalBody(await sql(inst, q, "m2-admin")).kind).toBe("ApprovalRequired");
     // Not for other people.
     expect(approvalBody(await sql(inst, q, "m2-analyst")).kind).toBe("ApprovalRequired");
-    expect(audit.getEntries(50).filter((e) => e.status === "BREAK_GLASS").length).toBe(2);
+    expect(audit.getEntries(50).filter((e) => e.status === "BREAK_GLASS").length).toBe(1);
 
     clockMs += 121_000;
     expect(approvalBody(await sql(inst, q, "m2-admin")).kind).toBe("ApprovalRequired");
   });
 
-  it("refuses API-key approvers unless the policy allows them", async () => {
-    const { inst } = gateway(
-      policyDoc({
-        approvals: {
-          rules: [{ name: "usage", level: "second_person", when: { tables: ["api_usage"] } }],
-        },
-      })
-    );
-    const a = approvalBody(await sql(inst, "SELECT COUNT(*) AS n FROM api_usage", "m2-analyst"));
-    expect((await callTool(inst, "approve_query", { approval_id: a.approval_id }, "m2-admin")).content[0].text).toMatch(
-      /OAuth sign-in/
-    );
+  it("rejects an attempt to enable API-key approval", () => {
+    expect(() => resolve(policyDoc({ approvals: { allow_non_oauth_approvers: true } }))).toThrow();
   });
 });
 

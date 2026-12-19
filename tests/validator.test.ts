@@ -256,14 +256,13 @@ describe("SQLValidator Allowlist and Recursive AST Security", () => {
       expect(res.sanitizedQuery).toContain("LIMIT 100");
     });
 
-    it("should clamp LIMIT exceeding maxRows (1000) to 1000", () => {
+    it("rejects explicit LIMIT above maxRows", () => {
       const res = validator.validate(
         "SELECT id, name FROM customers LIMIT 50000",
         "analyst"
       );
-      expect(res.valid).toBe(true);
-      expect(res.limitInjected).toBe(1000);
-      expect(res.sanitizedQuery).toContain("LIMIT 1000");
+      expect(res.valid).toBe(false);
+      expect(res.violationReason).toMatch(/maximum/);
     });
 
     it("should preserve valid user limits under 1000", () => {

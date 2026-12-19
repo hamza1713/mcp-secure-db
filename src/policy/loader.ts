@@ -372,6 +372,7 @@ export interface ResolvedPolicy {
     pgTenantSetting: string;
     pgPrincipalSetting: string;
   };
+  maxResultBytes: number;
   adhocSql: {
     enabled: boolean;
     allowedRoles: string[];
@@ -693,6 +694,7 @@ export function resolvePolicyObject(
       pgTenantSetting: doc.tenant_isolation.pg_tenant_setting,
       pgPrincipalSetting: doc.tenant_isolation.pg_principal_setting,
     },
+    maxResultBytes: doc.results.max_bytes,
     adhocSql: {
       enabled: doc.adhoc_sql.enabled,
       allowedRoles: [...doc.adhoc_sql.allowed_roles],
@@ -838,6 +840,7 @@ export function buildDefaultDemoPolicy(
       pgTenantSetting: "app.tenant_id",
       pgPrincipalSetting: "app.principal",
     },
+    maxResultBytes: 1024 * 1024,
     adhocSql: {
       enabled: true,
       allowedRoles: ["analyst", "admin"],

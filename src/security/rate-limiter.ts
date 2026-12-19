@@ -1,4 +1,10 @@
 import crypto from "node:crypto";
+import { ChargeJournal } from "./charge-journal.js";
+import { RedisRateLimitStore } from "./redis-rate-limit-store.js";
+import { delivery } from "./delivery.js";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import type { RowCharge } from "./rate-limit-store.js";
 import { UserRole } from "../types.js";
 import { MetricsRegistry, metricsRegistry } from "../observability/metrics.js";
 import {
@@ -120,6 +126,7 @@ function withTimeout<T>(promise: Promise<T>, seconds: number): Promise<T> {
 export class RateLimiter {
   private readonly limits: Record<UserRole, RateLimitTierConfig>;
   private readonly store: RateLimitStore;
+  private journal?: ChargeJournal;
   private readonly namespace: string;
   private readonly keySecret?: string;
   private readonly commandTimeoutSeconds: number;
@@ -168,7 +175,7 @@ export class RateLimiter {
    * Checks the role's tier and, when allowed, consumes one query slot in the
    * same atomic store operation, so failed or timed-out queries still count.
    */
-  async acquire(principal: string, role: UserRole): Promise<RateLimitDecision> {
+  async acquire(principal: string, role: UserRole, parent?: string): Promise<RateLimitDecision> {
     const tier = this.tierFor(role);
     if (tier.maxQueriesPerMinute === 0) {
       return {
@@ -180,7 +187,7 @@ export class RateLimiter {
     let result: StoreConsumeResult;
     try {
       result = await withTimeout(
-        this.store.consume(this.keyFor(principal), tier),
+        this.store.consume(this.budgetKey(principal, parent), tier),
         this.commandTimeoutSeconds
       );
     } catch (err) {
@@ -211,10 +218,105 @@ export class RateLimiter {
     };
   }
 
-  /**
-   * Charges returned rows to the principal's budget. The budget is checked
-   * before a query runs, so one query may overshoot it by up to its row cap.
-   */
+  private budgetKey(principal: string, parent?: string) {
+    return (parent ? this.keyFor(parent) + "/" : "") + this.keyFor(principal);
+  }
+
+  private async cancel(charge: RowCharge) {
+    const outcome = await withTimeout(this.store.chargeIfFits!(charge, true), 0.5);
+    if (outcome !== false) throw new Error("Accounting cancellation unconfirmed.");
+  }
+
+  private recoveryTimer?: NodeJS.Timeout;
+  private recovering = false;
+
+  private async recover(store: RedisRateLimitStore) {
+    if (this.recovering) return;
+    this.recovering = true;
+    try {
+      const entries = await withTimeout(store.intent("claim"), 1);
+      if (Array.isArray(entries)) for (const entry of entries) {
+        const charge = JSON.parse(entry) as RowCharge;
+        await this.cancel(charge);
+        await withTimeout(store.intent("remove", charge), 1);
+      }
+    } catch (error) {
+      this.storeFailed("reconcile", error);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  startJournal(directory: string, namespace: string) {
+    if (this.store.kind === "redis" && this.store.chargeIfFits) {
+      const scope = crypto.createHash("sha256").update(namespace).digest("hex").slice(0, 16);
+      const store = this.store;
+      if (store instanceof RedisRateLimitStore) {
+        this.recoveryTimer = setInterval(() => void this.recover(store), 2000);
+        this.recoveryTimer.unref();
+        if (!existsSync(path.join(directory, "usage-" + scope + ".db"))) return;
+      }
+      // Drain intents from the previous local journal during upgrades.
+      this.journal = new ChargeJournal(charge => this.cancel(charge), directory, scope);
+    }
+  }
+
+  stopJournal() { clearInterval(this.recoveryTimer); this.journal?.close(); }
+
+  async chargeReleasedRows(principal: string, role: UserRole, rows: number,
+    agent?: { principal: string; role: UserRole }, signal?: AbortSignal, count = () => {}) {
+    if (rows === 0) return;
+    if (!Number.isSafeInteger(rows) || rows < 0 || !this.store.chargeIfFits) {
+      throw new Error("AccountingUnavailable: no atomic accounting store.");
+    }
+    const budgets = [{ key: this.keyFor(principal), limit: this.tierFor(role).maxRowsPerHour }];
+    if (agent) budgets.push({ key: this.budgetKey(agent.principal, principal),
+      limit: this.tierFor(agent.role).maxRowsPerHour });
+    const charge = { id: crypto.randomUUID(), rows, budgets };
+    const redis = this.store instanceof RedisRateLimitStore ? this.store : undefined;
+    if (redis) {
+      if (await withTimeout(redis.intent("prepare", charge), 0.5) !== 1) throw new Error("AccountingUnavailable");
+    } else await this.journal?.prepare(charge);
+    const release = async () => redis
+      ? await withTimeout(redis.intent("release", charge), 0.5) === 1
+      : !this.journal || await this.journal.release(charge.id);
+    const refund = async () => {
+      if (redis) await withTimeout(redis.intent("prepare", charge), 0.5);
+      await this.cancel(charge);
+      if (redis) await withTimeout(redis.intent("remove", charge), 0.5);
+      else await this.journal?.release(charge.id);
+    };
+    let result: boolean | undefined;
+    for (let attempt = 0; attempt < 2 && !signal?.aborted; attempt++) {
+      try {
+        result = await withTimeout(this.store.chargeIfFits(charge), 0.5);
+        if (typeof result === "boolean") break;
+      } catch (err) {
+        this.storeFailed("charge", err);
+      }
+    }
+    if (result === false) {
+      await release();
+      throw new Error("RowBudgetExceeded: full result exceeds remaining allowance.");
+    }
+    const confirmed = result === true && !signal?.aborted && await release().catch(error => {
+      this.storeFailed("release", error);
+      return false;
+    });
+    if (!confirmed || signal?.aborted) {
+      try {
+        await refund();
+      } catch (err) {
+        this.storeFailed("cancel", err);
+      }
+      throw new Error("AccountingUnavailable: delivery was withheld.");
+    }
+    const scope = delivery.getStore();
+    if (scope) await scope.register(refund, count);
+    else count();
+  }
+
+  /** Legacy counter API for callers without a response. Gateway deliveries use chargeReleasedRows. */
   async recordRows(principal: string, count: number): Promise<void> {
     if (!(count > 0)) return;
     try {

@@ -60,6 +60,8 @@ services:
           exec 3<>/dev/tcp/127.0.0.1/9000 &&
           printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
           grep -q '"UP"' <&3
+      # First boot builds Keycloak and imports the demo realm on slow hosts.
+      start_period: 120s
       interval: 3s
       timeout: 3s
       retries: 60

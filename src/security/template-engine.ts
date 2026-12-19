@@ -23,6 +23,7 @@ export interface CompiledTemplate {
   contextParamsUsed: string[];
   inputSchema: z.ZodObject<Record<string, z.ZodTypeAny>>;
   limitApplied: number;
+  defaultLimitApplied: boolean;
 }
 
 interface PlaceholderSpan {
@@ -156,7 +157,8 @@ function buildContextDummyLiteral(ctxParamName: string): string {
 
 export function buildDummyValidationSql(
   sql: string,
-  declaredParams: Record<string, TemplateParameterPolicy>
+  declaredParams: Record<string, TemplateParameterPolicy>,
+  args?: Record<string, unknown>
 ): string {
   const spans = findNamedPlaceholders(sql);
   let out = "";
@@ -178,7 +180,9 @@ export function buildDummyValidationSql(
           `TemplateValidationError: SQL references undeclared parameter ':${span.name}'.`
         );
       }
-      literal = buildDummyLiteral(def);
+      const bound = args?.[span.name];
+      literal = (def.type === "integer" || def.type === "number") &&
+        typeof bound === "number" && Number.isFinite(bound) ? String(bound) : buildDummyLiteral(def);
     }
     out += sql.slice(cursor, span.start) + literal;
     cursor = span.end;
@@ -324,6 +328,7 @@ export function compileAndValidateTemplate(
   const dummySql = buildDummyValidationSql(template.sql, template.parameters);
 
   let effectiveLimit = 100;
+  let defaultLimitApplied = false;
   for (const role of template.allowed_roles) {
     const res = validateFn(dummySql, role);
     if (!res.valid) {
@@ -333,6 +338,7 @@ export function compileAndValidateTemplate(
     }
     if (res.limitInjected !== undefined) {
       effectiveLimit = res.limitInjected;
+      defaultLimitApplied = !!res.defaultLimitApplied;
     }
   }
 
@@ -342,10 +348,10 @@ export function compileAndValidateTemplate(
     template.parameters
   );
 
-  // Ensure bounded row limit if template SQL omitted LIMIT
-  const finalSql = /\bLIMIT\b/i.test(parameterizedSql)
-    ? parameterizedSql
-    : `${parameterizedSql} LIMIT ${effectiveLimit}`;
+  // Keep the bound placeholders intact. The parser determines the outer limit.
+  const finalSql = defaultLimitApplied
+    ? `SELECT * FROM (\n${parameterizedSql}\n) AS _mcp_bounded LIMIT ${effectiveLimit}`
+    : parameterizedSql;
 
   return {
     definition: template,
@@ -355,6 +361,7 @@ export function compileAndValidateTemplate(
     contextParamsUsed,
     inputSchema: buildTemplateZodSchema(template.parameters),
     limitApplied: effectiveLimit,
+    defaultLimitApplied,
   };
 }
 

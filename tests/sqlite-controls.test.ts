@@ -29,7 +29,7 @@ describe("Worker-Isolated SQLite Hardening Controls (P0-1 & P0-2)", () => {
         WITH RECURSIVE spin(n) AS (
           SELECT 1
           UNION ALL
-          SELECT n + 1 FROM spin WHERE n < 500000000
+          SELECT n + 1 FROM spin WHERE n < 5000000
         )
         SELECT SUM(n) AS total FROM spin
       `;
@@ -44,7 +44,7 @@ describe("Worker-Isolated SQLite Hardening Controls (P0-1 & P0-2)", () => {
       ).rejects.toThrow(QueryTimeoutError);
       const elapsedMs = performance.now() - started;
 
-      // Proves the main thread killed the worker rather than waiting for 500M rows
+      // The caller receives the timeout before shutdown waits for native work.
       expect(elapsedMs).toBeLessThan(2500);
       expect(shortDeadlineEngine.getWorkerTerminationCount()).toBe(1);
 

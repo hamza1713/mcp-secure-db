@@ -138,6 +138,7 @@ export interface ApprovalRecord {
   queryPreview: string;
   binding: string;
   requester: {
+    subject?: string;
     principal: string;
     baseRole: string;
     agentId?: string;
@@ -175,7 +176,7 @@ export interface ApprovalStore {
    * (the weak `confirm` level, which the requester's client confirms itself).
    */
   consume(id: string, binding: string, now: number, allowPending: boolean): Promise<boolean>;
-  listPending(now: number, limit: number): Promise<ApprovalRecord[]>;
+  listPending(now: number, limit: number, visible?: (record: ApprovalRecord) => boolean): Promise<ApprovalRecord[]>;
   /** Starts break-glass for a principal unless one is already active. */
   startBreakGlass(record: BreakGlassRecord): Promise<boolean>;
   getBreakGlass(principal: string, now: number): Promise<BreakGlassRecord | null>;
@@ -241,9 +242,9 @@ export class MemoryApprovalStore implements ApprovalStore {
     return false;
   }
 
-  async listPending(now: number, limit: number): Promise<ApprovalRecord[]> {
+  async listPending(now: number, limit: number, visible?: (record: ApprovalRecord) => boolean): Promise<ApprovalRecord[]> {
     return [...this.approvals.values()]
-      .filter((r) => r.status === "pending" && r.expiresAt > now)
+      .filter((r) => r.status === "pending" && r.expiresAt > now && (!visible || visible(r)))
       .sort((a, b) => a.createdAt - b.createdAt)
       .slice(0, limit)
       .map((r) => ({ ...r, rules: [...r.rules] }));
@@ -327,7 +328,7 @@ export class RedisApprovalStore implements ApprovalStore {
     if (!/^rediss?:\/\//.test(options.url)) {
       throw new Error("RedisApprovalStore: url must start with redis:// or rediss://");
     }
-    this.prefix = `${options.keyPrefix ?? "mcpsdb:v1:"}appr:`;
+    this.prefix = `${options.keyPrefix ?? "mcpsdb:v1:"}appr:v2:`;
   }
 
   private async getClient(): Promise<MinimalRedis> {
@@ -434,7 +435,7 @@ export class RedisApprovalStore implements ApprovalStore {
     return false;
   }
 
-  async listPending(now: number, limit: number): Promise<ApprovalRecord[]> {
+  async listPending(now: number, limit: number, visible?: (record: ApprovalRecord) => boolean): Promise<ApprovalRecord[]> {
     const ids = await this.cmd<string[]>(["ZRANGE", this.pendingIndex(), "0", String(limit * 4)]);
     const out: ApprovalRecord[] = [];
     for (const id of ids) {
@@ -443,6 +444,7 @@ export class RedisApprovalStore implements ApprovalStore {
         await this.cmd(["ZREM", this.pendingIndex(), id]);
         continue;
       }
+      if (visible && !visible(r)) continue;
       out.push(r);
       if (out.length >= limit) break;
     }

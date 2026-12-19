@@ -24,7 +24,7 @@ describe("Live PostgreSQL Phase 0: masked views and audit sink", () => {
             pg_role: "mcp_analyst_masked",
             pii_mode: "transform",
           },
-          admin: { tables: ["customers", "api_usage"], pg_role: "mcp_admin", allow_pii: true },
+          admin: { tables: ["customers", "api_usage"], pg_role: "mcp_full", allow_pii: true },
         },
         pii: {
           columns: { customers: ["billing_email", "stripe_customer_id"] },

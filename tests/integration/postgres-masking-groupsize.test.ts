@@ -1,11 +1,3 @@
-/**
- * Live PostgreSQL checks for Phase 2 M3 (PII masking and tokenization) and
- * M4 (minimum group size), end to end through the MCP server: validator,
- * READ ONLY transaction under SET LOCAL ROLE, post-processing, result policy.
- *
- * The masking role runs as mcp_admin because PostgreSQL needs SELECT on the
- * masked columns; the gateway validator is the control for those columns.
- */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { resolvePolicyObject } from "../../src/policy/loader.js";
 import { createSecureMcpServer, type SecureMcpServerInstance } from "../../src/index.js";
@@ -31,9 +23,9 @@ function policy() {
       roles: {
         public_viewer: { tables: [] },
         analyst: { tables: ["customers", "api_usage"], aggregate_only: true },
-        admin: { tables: ["customers", "api_usage"] },
-        masked_support: { tables: ["customers"], pg_role: "mcp_admin", pii_mode: "transform" },
-        plain_support: { tables: ["customers"], pg_role: "mcp_admin" },
+        admin: { pg_role: "mcp_full", tables: ["customers", "api_usage"] },
+        masked_support: { tables: ["customers", "api_usage"], pg_role: "mcp_analyst_masked", pii_mode: "transform" },
+        plain_support: { tables: ["customers"], pg_role: "mcp_support" },
       },
       pii: {
         columns: { customers: ["billing_email", "stripe_customer_id"] },
@@ -120,7 +112,7 @@ describe("Live PostgreSQL masking and minimum group size", () => {
       expect(r.isError).toBe(true);
     });
 
-    it("still blocks PII for a role that did not opt in, even with a privileged pg_role", async () => {
+    it("still blocks PII for a role that did not opt in, with a dedicated pg_role", async () => {
       const { r } = await run("SELECT name, billing_email FROM customers", "pg-plain");
       expect(r.isError).toBe(true);
       const body = await ok("SELECT id, name FROM customers ORDER BY id", "pg-plain");

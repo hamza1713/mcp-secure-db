@@ -50,22 +50,20 @@ describe("Phase 2: Official PostgreSQL WASM AST Validator (libpg-query)", () => 
       });
     }
 
-    it("clamps explicit LIMIT and FETCH FIRST exceeding maxRows via _mcp_bounded wrapper", () => {
+    it("rejects explicit LIMIT and FETCH FIRST exceeding maxRows", () => {
       const r1 = validator.validate(
         "SELECT id, name FROM customers LIMIT 50000",
         "analyst"
       );
-      expect(r1.valid).toBe(true);
-      expect(r1.limitInjected).toBe(1000);
-      expect(r1.sanitizedQuery).toContain("_mcp_bounded LIMIT 1000");
+      expect(r1.valid).toBe(false);
+      expect(r1.violationReason).toMatch(/maximum/);
 
       const r2 = validator.validate(
         "SELECT id, name FROM customers FETCH FIRST 99999 ROWS ONLY",
         "analyst"
       );
-      expect(r2.valid).toBe(true);
-      expect(r2.limitInjected).toBe(1000);
-      expect(r2.sanitizedQuery).toContain("_mcp_bounded LIMIT 1000");
+      expect(r2.valid).toBe(false);
+      expect(r2.violationReason).toMatch(/maximum/);
     });
 
     it("preserves LIMIT 0 accurately without defaulting to 100", () => {

@@ -12,7 +12,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format(
-      'CREATE POLICY tenant_isolation ON %I FOR SELECT TO mcp_analyst, mcp_viewer
+      'CREATE POLICY tenant_isolation ON %I FOR SELECT TO mcp_analyst, mcp_viewer, mcp_view_owner
          USING (tenant_id = current_setting(''app.tenant_id'', true))', t);
     EXECUTE format('CREATE POLICY admin_all_tenants ON %I FOR SELECT TO mcp_admin USING (true)', t);
   END LOOP;
