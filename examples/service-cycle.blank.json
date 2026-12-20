@@ -1,0 +1,22 @@
+{
+  "commit": "",
+  "imageSha256": "",
+  "policySha256": "",
+  "workflow": "",
+  "normalRps": null,
+  "peakRps": null,
+  "baselineRef": "",
+  "signedReleaseRef": "",
+  "correctnessRef": "",
+  "clientChecksRef": "",
+  "outageAndAlertRef": "",
+  "rollbackSeconds": null,
+  "rollbackAndReceiptsRef": "",
+  "onCallRef": "",
+  "supportTermsRef": "",
+  "retentionRef": "",
+  "restoreDrillRef": "",
+  "securityApprovalRef": "",
+  "peakStart": "",
+  "soakStart": ""
+}

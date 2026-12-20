@@ -1,5 +1,7 @@
 # Phase 3 evaluation and review
 
+For staging, incident response and the operating cycle, follow [Operating a limited read pilot](PILOT_OPERATIONS.md).
+
 Start with synthetic data. Keep buyer records, findings and signed decisions in a private system outside Git. Share only the minimum required with authorized reviewers. A green build establishes the results for its fixtures. A customer data owner decides whether a specific pilot may proceed.
 
 ## Reproduce the synthetic run
