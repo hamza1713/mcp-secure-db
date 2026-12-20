@@ -1,0 +1,20 @@
+# Synthetic SQLite fixture for the disposable kind cluster only.
+version: 1
+roles:
+  public_viewer:
+    tables: [customers]
+  analyst:
+    tables: [customers]
+adhoc_sql:
+  enabled: false
+  allowed_roles: []
+audit:
+  fail_closed: true
+  sinks:
+    - type: webhook
+templates:
+  - name: customer_count_v1
+    description: Count synthetic customer accounts
+    allowed_roles: [analyst]
+    sql: SELECT COUNT(*) AS accounts FROM customers LIMIT 1
+    parameters: {}

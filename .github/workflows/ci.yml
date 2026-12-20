@@ -194,6 +194,9 @@ jobs:
       - name: Verify audit persistence and independent receipts across pod replacement
         run: bash scripts/chart-rehearsal.sh
 
+      - name: Open one synthetic report and restore the closed image and policy
+        run: bash scripts/canary-rehearsal.sh
+
   load-smoke:
     runs-on: ubuntu-latest
     steps:
