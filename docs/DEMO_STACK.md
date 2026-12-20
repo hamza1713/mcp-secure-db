@@ -1,5 +1,7 @@
 # Demo stack
 
+For synthetic revenue checks and the private customer review worksheet, see [Phase 3 evaluation](EVALUATION.md). [E:CLAIM-107] [E:CLAIM-109]
+
 A local, one-command environment for showing mcp-secure-db to stakeholders and for trying it as a real MCP server on realistic PostgreSQL data. It runs the gateway, PostgreSQL 17, Redis and Keycloak with Docker Compose (`docker-compose.demo.yml`). Every port binds to `127.0.0.1`, and every secret in it is a demo-only value.
 
 ## Start, use, stop

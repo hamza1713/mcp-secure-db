@@ -1,0 +1,70 @@
+{
+  "commit": "",
+  "ciRunRef": "",
+  "trials": [
+    {
+      "team": "",
+      "agreementRef": "",
+      "resultsRef": "",
+      "paid": false,
+      "supportCommitment": false,
+      "installationDays": null,
+      "assistanceHours": null,
+      "policyViolations": null,
+      "unmatchedDecisions": null,
+      "tasks": [
+        {
+          "id": "",
+          "correct": null,
+          "baselineMinutes": null,
+          "gatewayMinutes": null,
+          "baselineReviewMinutes": null,
+          "gatewayReviewMinutes": null
+        }
+      ]
+    },
+    {
+      "team": "",
+      "agreementRef": "",
+      "resultsRef": "",
+      "paid": false,
+      "supportCommitment": false,
+      "installationDays": null,
+      "assistanceHours": null,
+      "policyViolations": null,
+      "unmatchedDecisions": null,
+      "tasks": [
+        {
+          "id": "",
+          "correct": null,
+          "baselineMinutes": null,
+          "gatewayMinutes": null,
+          "baselineReviewMinutes": null,
+          "gatewayReviewMinutes": null
+        }
+      ]
+    }
+  ],
+  "application": {
+    "reviewer": "",
+    "independent": false,
+    "reportRef": "",
+    "openCritical": null,
+    "openHigh": null,
+    "remediationRef": ""
+  },
+  "database": {
+    "reviewer": "",
+    "independent": false,
+    "reportRef": "",
+    "openCritical": null,
+    "openHigh": null,
+    "remediationRef": ""
+  },
+  "residualRiskRef": "",
+  "decision": {
+    "owner": "",
+    "recordRef": "",
+    "outcome": "pending"
+  }
+}
