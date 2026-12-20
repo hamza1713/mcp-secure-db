@@ -1,0 +1,17 @@
+# Synthetic demo only. Generate the policy before starting the stack.
+services:
+  audit:
+    extends:
+      file: load/compose.reliability.yaml
+      service: audit
+    volumes:
+      - ./docker/postgres/init/04-audit.sql:/docker-entrypoint-initdb.d/04-audit.sql:ro
+  gateway:
+    environment:
+      MCP_SECURE_DB_AUDIT_DATABASE_URL: postgres://mcp_audit_writer:audit_fixture_only@audit:5432/receipts
+      MCP_SECURE_DB_REQUIRED_AUDIT_SINK: postgres
+    depends_on:
+      audit:
+        condition: service_healthy
+    volumes:
+      - ./tests/scratch/evaluation.yaml:/app/demo/stakeholder-demo.policy.yaml:ro

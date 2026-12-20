@@ -6,6 +6,7 @@
  *   pnpm demo:smoke
  */
 import { dates, loadOrders, verifyRevenue } from "./demo-revenue.js";
+import { recordEvidence, type Observation } from "./demo-evidence.js";
 
 const GATEWAY = process.env.DEMO_GATEWAY_URL ?? "http://localhost:8000";
 const KEYCLOAK = process.env.DEMO_KEYCLOAK_URL ?? "http://localhost:8080/realms/demo";
@@ -251,15 +252,26 @@ async function main(): Promise<number> {
 
   if (process.env.DEMO_EVALUATE === "true") {
     const orders = loadOrders();
+    const observations: Observation[] = [];
     for (const [tenant, bearer] of [["tenant_acme", alice], ["tenant_globex", carol]]) {
+      const identity = JSON.parse((await call(bearer, "whoami")).content[0].text);
+      expect(identity.authenticated && identity.role === "analyst" && identity.tenantId === tenant, "unexpected analyst");
       for (const since of dates) {
         await check(`Monthly revenue for ${tenant} since ${since}`, async () => {
-          const rows = rowsOf(await call(bearer, "monthly_revenue", { since }));
+          const result = await call(bearer, "monthly_revenue", { since });
+          const rows = rowsOf(result);
           verifyRevenue(orders, tenant, since, rows);
+          const { requestId, rowCount } = JSON.parse(result.content[0].text);
+          expect(rowCount === rows.length, "incorrect row count");
+          observations.push({ principal: identity.principal, tenantId: tenant, since, requestId, rowCount });
           return `${rows.length} matching months`;
         });
       }
     }
+    await check("Strict evaluation receipts", async () => {
+      recordEvidence(observations);
+      return "reconciled";
+    });
   }
 
   let failed = 0;
