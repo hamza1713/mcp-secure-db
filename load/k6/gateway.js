@@ -30,6 +30,8 @@ const P95_MS = Number(__ENV.P95_MS || (IS_SMOKE ? 2000 : 500));
 const allowedLatency = new Trend("gateway_allowed_latency", true);
 const deniedLatency = new Trend("gateway_denied_latency", true);
 const wrongOutcome = new Counter("gateway_wrong_outcome");
+const confirmed = new Counter("gateway_confirmed");
+const refused = new Counter("gateway_refused");
 
 export const options = {
   discardResponseBodies: false,
@@ -92,6 +94,17 @@ function expectAllowed(tool) {
     "allowed: HTTP 200": (r) => r.status === 200,
     "allowed: tool succeeded": (r) => !isToolError(r.body) && /rowCount/.test(r.body || ""),
   });
+  if (ok && __ENV.RECONCILE === "true") {
+    const event = res.body.split("\n").find(line => line.startsWith("data:"));
+    const message = JSON.parse(event ? event.slice(5) : res.body);
+    const payload = JSON.parse(message.result.content[0].text);
+    if (!payload.requestId || !Array.isArray(payload.rows) || payload.rows.length !== payload.rowCount) {
+      wrongOutcome.add(1);
+    } else {
+      confirmed.add(1);
+      console.log("receipt=" + payload.requestId + ":" + payload.rowCount);
+    }
+  }
   if (!ok) {
     wrongOutcome.add(1);
     if (__ENV.DEBUG_FAILURES) console.warn(`unexpected result (${res.status}): ${String(res.body).slice(0, 300)}`);
@@ -106,6 +119,7 @@ function expectDenied(tool) {
     "denied: tool refused": (r) => isToolError(r.body) || /"error"/.test(r.body || ""),
   });
   if (!ok) wrongOutcome.add(1);
+  else if (__ENV.RECONCILE === "true") refused.add(1);
   deniedLatency.add(res.timings.duration);
 }
 
@@ -134,6 +148,8 @@ export function handleSummary(data) {
     targetRatePerSecond: RATE,
     duration: DURATION,
     requests: val("http_reqs", "count"),
+    confirmed: val("gateway_confirmed", "count") || 0,
+    refused: val("gateway_refused", "count") || 0,
     achievedRatePerSecond: val("http_reqs", "rate"),
     httpFailedRate: val("http_req_failed", "rate"),
     checksPassedRate: val("checks", "rate"),

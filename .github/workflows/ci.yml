@@ -221,6 +221,28 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.load.yml down -v
 
+  reliability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: docker-compose.load.yml:load/compose.reliability.yaml
+      COMPOSE_PROJECT_NAME: phase2-reliability
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconcile sustained traffic and exercise dependency outages
+        run: bash scripts/reliability.sh
+      - name: Keep reliability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reliability-results
+          path: |
+            bench/load/reliability.json
+            bench/load/recovery.log
+      - name: Stop disposable reliability services
+        if: always()
+        run: docker compose down -v
+
   demo-smoke:
     runs-on: ubuntu-latest
     steps:

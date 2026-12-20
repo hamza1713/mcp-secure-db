@@ -68,7 +68,7 @@ config:
   otel:
     enabled: false
     includeSql: false
-  # Seconds to keep serving after SIGTERM before draining, so load balancers
+  # Seconds to keep serving in preStop before SIGTERM, so load balancers
   # stop routing to the pod first.
   shutdownDelaySeconds: 5
   # Seconds to wait for in-flight calls to finish before exiting.

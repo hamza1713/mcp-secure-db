@@ -2,6 +2,12 @@
 
 How the gateway behaves under sustained load, how the numbers were measured, and how to size a deployment. These are measurements from **one laptop**, not a statement of capacity on other hardware: rerun them on hardware like yours before planning capacity.
 
+## Phase 2 reliability checks
+
+The GitHub Actions reliability job runs a five-minute mixed workload at 20 requests per second through nginx and two gateways. It uses an independent PostgreSQL audit writer and Redis with append-only persistence. The job requires p95 below 750 ms, no dropped iterations, no HTTP failures and no wrong outcomes. Each successful result must match a stored request ID and row count [E:CLAIM-106].
+
+After the load run, CI stops Redis, the query database and the audit writer separately. Both replicas must withhold SQL and template results, return unhealthy readiness while remaining live, then resume queries after recovery. The job compares local audit IDs and hashes with the independent writer and saves the summary and recovery log. The chart job separately sends authenticated traffic during upgrade and rollback. These synthetic checks do not establish customer capacity or long-duration reliability [E:CLAIM-106].
+
 ## Method
 
 - **Stack** (`docker-compose.load.yml`): two gateway replicas behind nginx (round robin), PostgreSQL 17 and Redis 7. Rate limits are shared through Redis, so every request takes the Redis path. The policy is `load/policy.load.yaml` (PostgreSQL engine, pool of 10 connections per replica, limits raised so the test measures the gateway rather than the limiter).

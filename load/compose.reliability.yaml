@@ -1,0 +1,29 @@
+# CI overlay. The workload policy is generated from policy.load.yaml before startup.
+x-strict: &strict
+  environment:
+    MCP_SECURE_DB_AUDIT_DATABASE_URL: postgres://mcp_audit_writer:audit_fixture_only@audit:5432/receipts
+    MCP_SECURE_DB_REQUIRED_AUDIT_SINK: postgres
+  volumes:
+    - ./load/policy.reliability.yaml:/app/load/policy.load.yaml:ro
+    - ./load/check-service.mjs:/app/load/check-service.mjs:ro
+  depends_on:
+    audit:
+      condition: service_healthy
+
+services:
+  gateway-a: *strict
+  gateway-b: *strict
+  redis:
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+  audit:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: receipts
+      POSTGRES_PASSWORD: ci-only-test
+    volumes:
+      - ./docker/postgres/init/04-audit.sql:/docker-entrypoint-initdb.d/04-audit.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d receipts"]
+      interval: 2s
+      timeout: 2s
+      retries: 30

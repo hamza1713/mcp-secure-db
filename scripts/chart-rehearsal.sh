@@ -32,6 +32,9 @@ version: 1
 roles:
   analyst:
     tables: [customers]
+    rate_limit:
+      max_queries_per_minute: 5000
+      max_rows_per_hour: 100000
 audit:
   fail_closed: true
   sinks:
@@ -67,6 +70,30 @@ probe_replicas() {
 }
 probe_replicas 2
 helm test rolling
+# Keep a client in a separate pod for both transitions. Open a new connection
+# per query so Service endpoint changes are exercised, with no automatic retries.
+kubectl exec receiver -- node -e '
+  const fs=require("fs");
+  (async()=>{
+    let calls=0;
+    while(!fs.existsSync("/tmp/finished")) {
+      const r=await fetch("http://rolling:8000/mcp",{
+        signal:AbortSignal.timeout(10000),method:"POST",
+        headers:{connection:"close","content-type":"application/json",accept:"application/json, text/event-stream",authorization:"Bearer ci-only-analyst-key"},
+        body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"execute_analytical_sql",arguments:{query:"SELECT id FROM customers LIMIT 1"}}})});
+      const text=await r.text();
+      const event=text.split("\n").find(l=>l.startsWith("data:"));
+      const msg=JSON.parse(event?event.slice(5):text);
+      if(!r.ok || msg.result?.isError || JSON.parse(msg.result.content[0].text).rows.length!==1) throw Error(text);
+      if(++calls===1) fs.writeFileSync("/tmp/started","yes");
+      if(calls>1200) throw Error("Rollout exceeded test window");
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    if(calls<10) throw Error("Insufficient traffic");
+    console.log("Successful queries during upgrade and rollback:",calls);
+  })()' &
+client=$!
+kubectl exec receiver -- node -e 'const fs=require("fs"); let n=0; const t=setInterval(()=>{if(fs.existsSync("/tmp/started"))clearInterval(t);else if(++n>100)process.exit(1)},200)'
 helm upgrade rolling "$chart" --reuse-values --set image.tag=ci --wait
 kubectl rollout status deployment/rolling --timeout=180s
 probe_replicas 4
@@ -77,3 +104,5 @@ kubectl rollout status deployment/rolling --timeout=180s
 [[ "$(kubectl get deployment rolling -o jsonpath='{.spec.template.spec.containers[0].image}')" == mcp-secure-db:previous ]]
 probe_replicas 6
 helm test rolling
+kubectl exec receiver -- node -e 'require("fs").writeFileSync("/tmp/finished","yes")'
+wait "$client"

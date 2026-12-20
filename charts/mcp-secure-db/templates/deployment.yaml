@@ -57,6 +57,13 @@ spec:
         - name: gateway
           image: {{ include "mcp-secure-db.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if gt (int .Values.config.shutdownDelaySeconds) 0 }}
+          # Let Service endpoints converge before SIGTERM closes admission.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["node", "-e", "setTimeout(() => {}, {{ mul .Values.config.shutdownDelaySeconds 1000 }})"]
+          {{- end }}
           # The image has no ENTRYPOINT, so `args` alone would replace its CMD.
           command:
             - node
@@ -90,7 +97,7 @@ spec:
             - name: MCP_SECURE_DB_REQUIRED_AUDIT_SINK
               value: {{ .Values.audit.sink.type | quote }}
             - name: MCP_SECURE_DB_SHUTDOWN_DELAY_SECONDS
-              value: {{ .Values.config.shutdownDelaySeconds | quote }}
+              value: "0"
             - name: MCP_SECURE_DB_DRAIN_TIMEOUT_SECONDS
               value: {{ .Values.config.drainTimeoutSeconds | quote }}
             - name: MCP_SECURE_DB_METRICS_PUBLIC
