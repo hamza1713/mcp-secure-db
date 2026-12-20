@@ -26,6 +26,7 @@ const IS_SMOKE = SCENARIO === "smoke";
 const RATE = Number(__ENV.RATE || (IS_SMOKE ? 20 : 100));
 const DURATION = __ENV.DURATION || (IS_SMOKE ? "20s" : "60s");
 const P95_MS = Number(__ENV.P95_MS || (IS_SMOKE ? 2000 : 500));
+const RECONCILE = __ENV.RECONCILE === "true";
 
 const allowedLatency = new Trend("gateway_allowed_latency", true);
 const deniedLatency = new Trend("gateway_denied_latency", true);
@@ -41,11 +42,14 @@ export const options = {
       rate: RATE,
       timeUnit: "1s",
       duration: DURATION,
-      preAllocatedVUs: Math.max(10, Math.ceil(RATE / 4)),
+      // Reserve a full second of concurrent starts for the receipt drill.
+      // Growing the pool only after saturation can lose scheduled iterations.
+      preAllocatedVUs: Math.max(10, Math.ceil(RECONCILE ? RATE : RATE / 4)),
       maxVUs: Math.max(50, RATE * 2),
     },
   },
   thresholds: {
+    ...(RECONCILE ? { dropped_iterations: ["count<1"] } : {}),
     http_req_failed: ["rate<0.01"],
     checks: ["rate>0.99"],
     gateway_wrong_outcome: ["count<1"],
@@ -94,7 +98,7 @@ function expectAllowed(tool) {
     "allowed: HTTP 200": (r) => r.status === 200,
     "allowed: tool succeeded": (r) => !isToolError(r.body) && /rowCount/.test(r.body || ""),
   });
-  if (ok && __ENV.RECONCILE === "true") {
+  if (ok && RECONCILE) {
     const event = res.body.split("\n").find(line => line.startsWith("data:"));
     const message = JSON.parse(event ? event.slice(5) : res.body);
     const payload = JSON.parse(message.result.content[0].text);
@@ -119,7 +123,7 @@ function expectDenied(tool) {
     "denied: tool refused": (r) => isToolError(r.body) || /"error"/.test(r.body || ""),
   });
   if (!ok) wrongOutcome.add(1);
-  else if (__ENV.RECONCILE === "true") refused.add(1);
+  else if (RECONCILE) refused.add(1);
   deniedLatency.add(res.timings.duration);
 }
 
