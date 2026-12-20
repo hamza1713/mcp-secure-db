@@ -83,7 +83,7 @@ jobs:
           ref: ${{ needs.plan.outputs.ref }}
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.34.10
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -112,7 +112,7 @@ jobs:
           ref: ${{ needs.plan.outputs.ref }}
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.34.10
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -120,23 +120,33 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build:cli
-      - name: Smoke-test the packed tarball
+      - name: Smoke-test the exact npm tarball
         run: |
+          VERSION="${{ needs.plan.outputs.version }}"
+          # A checked-in version may already exist on npm. Only the isolated
+          # rehearsal checkout gets a unique prerelease identifier.
+          if [ "$DRY_RUN" = "true" ]; then
+            VERSION="${VERSION}-rehearsal.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+            npm pkg set "version=$VERSION"
+          fi
           PACK_DIR="$(mktemp -d)"
           pnpm pack --pack-destination "$PACK_DIR"
+          TARBALL="$PACK_DIR/mcp-secure-db-$VERSION.tgz"
+          sha256sum "$TARBALL"
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
           cd "$(mktemp -d)"
           npm init -y > /dev/null
-          npm install --no-audit --no-fund "$PACK_DIR"/mcp-secure-db-*.tgz
-          test "$(npx --no-install mcp-secure-db --version)" = "mcp-secure-db ${{ needs.plan.outputs.version }}"
+          npm install --no-audit --no-fund "$TARBALL"
+          test "$(./node_modules/.bin/mcp-secure-db --version)" = "mcp-secure-db $VERSION"
+          ./node_modules/.bin/mcp-secure-db --validate-policy --config node_modules/mcp-secure-db/examples/policies/custom-roles.policy.yaml
+      - name: Rehearse npm publication without credentials
+        if: env.DRY_RUN == 'true'
+        run: npm publish "$TARBALL" --dry-run --tag rehearsal --provenance --access public
       - name: Publish to npm
+        if: env.DRY_RUN != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            npm publish --dry-run --provenance --access public
-          else
-            npm publish --provenance --access public
-          fi
+        run: npm publish "$TARBALL" --provenance --access public
 
   image:
     needs: [plan, verify]
