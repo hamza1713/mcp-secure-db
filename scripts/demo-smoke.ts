@@ -5,6 +5,8 @@
  *
  *   pnpm demo:smoke
  */
+import { dates, loadOrders, verifyRevenue } from "./demo-revenue.js";
+
 const GATEWAY = process.env.DEMO_GATEWAY_URL ?? "http://localhost:8000";
 const KEYCLOAK = process.env.DEMO_KEYCLOAK_URL ?? "http://localhost:8080/realms/demo";
 
@@ -246,6 +248,19 @@ async function main(): Promise<number> {
     expect(no.status === 401 && yes.status === 200, `got ${no.status}/${yes.status}`);
     return "401 without, 200 with";
   });
+
+  if (process.env.DEMO_EVALUATE === "true") {
+    const orders = loadOrders();
+    for (const [tenant, bearer] of [["tenant_acme", alice], ["tenant_globex", carol]]) {
+      for (const since of dates) {
+        await check(`Monthly revenue for ${tenant} since ${since}`, async () => {
+          const rows = rowsOf(await call(bearer, "monthly_revenue", { since }));
+          verifyRevenue(orders, tenant, since, rows);
+          return `${rows.length} matching months`;
+        });
+      }
+    }
+  }
 
   let failed = 0;
   for (const r of results) {

@@ -267,6 +267,8 @@ jobs:
         run: pnpm demo:up
 
       - name: Run the end-to-end demo checks through the MCP endpoint
+        env:
+          DEMO_EVALUATE: "true"
         run: pnpm demo:smoke
 
       - name: Verify the audit hash chain written during the checks
